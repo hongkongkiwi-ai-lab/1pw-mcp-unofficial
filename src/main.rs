@@ -5,17 +5,23 @@ use onepw_mcp::auth::{
     CredentialSlot, DEFAULT_KEYCHAIN_SERVICE, SecretResolutionInput, keychain_delete, keychain_get,
     keychain_set, read_hidden_tty_prompt, resolve_secret, sha256_hex,
 };
-use onepw_mcp::broker::VaultBroker;
+use onepw_mcp::broker::{NewFieldSpec, VaultBroker, item_tags};
+use onepw_mcp::client::{DaemonClient, percent_encode};
 use onepw_mcp::crypto::auk::AccountUnlockKey;
 use onepw_mcp::crypto::secret_key::SecretKey;
 use onepw_mcp::mcp::{
-    extract_field, item_summary, redact_concealed, resolve_op_uri_with_context, run_stdio,
+    extract_field, extract_note, extract_ssh_key_info, item_summary, redact_concealed,
+    resolve_op_uri_with_context, run_stdio,
 };
+use onepw_mcp::otp::generate_totp_for_item;
 use onepw_mcp::policy::{
     AccessMode, ApprovalMode, AuthzRequest, PolicyConfig, PolicyEngine, mint_capability_token,
 };
+use onepw_mcp::risk::GuardrailProfile;
 use onepw_mcp::server::{AppState, serve};
+use onepw_mcp::service::{ServiceConfig, install_service, service_status, uninstall_service};
 use onepw_mcp::store::EncryptedSnapshot;
+use onepw_mcp::tray::run_tray;
 use rand::RngCore;
 use serde_json::json;
 use std::net::SocketAddr;
@@ -36,14 +42,20 @@ struct Cli {
 
 #[derive(Args, Clone)]
 struct UnlockArgs {
+    /// Connect to a running `1pw-mcp serve` daemon over HTTP or Unix Domain Socket (e.g. `http://127.0.0.1:8787` or `unix:///path/to/1pw-mcp.sock`)
+    #[arg(long, env = "OP1_DAEMON")]
+    daemon: Option<String>,
+    /// API token used when talking to `--daemon`
+    #[arg(long, env = "OP1_API_TOKEN")]
+    daemon_token: Option<String>,
     /// Local B5-encrypted snapshot file path
     #[arg(long, env = "OP1_SNAPSHOT")]
     snapshot: Option<PathBuf>,
     /// Live 1Password B5 server base URL (e.g. https://my.1password.com)
     #[arg(long, env = "OP1_SERVER")]
     server: Option<String>,
-    /// 1Password account email
-    #[arg(long, env = "OP1_EMAIL")]
+    /// 1Password account email (required unless using --daemon)
+    #[arg(long, env = "OP1_EMAIL", default_value = "")]
     email: String,
     /// 1Password Master password (prefer --keychain, --password-file, --password-cmd, or OP1_PASSWORD)
     #[arg(long, env = "OP1_PASSWORD")]
@@ -84,6 +96,18 @@ struct UnlockArgs {
     /// Override approval mode: non-interactive | prompt | native | touchid | webhook
     #[arg(long, env = "OP1_APPROVAL_MODE")]
     approval_mode: Option<String>,
+    /// Override guardrail profile: read_only | strict | guarded | auto | full
+    #[arg(long, env = "OP1_GUARDRAIL_PROFILE")]
+    guardrail_profile: Option<String>,
+    /// Optional OpenAI-compatible fast-model endpoint for AI risk analysis (metadata-only, never secrets)
+    #[arg(long, env = "OP1_RISK_MODEL_URL")]
+    risk_model_url: Option<String>,
+    /// Fast model name for AI risk analysis (e.g. gpt-4o-mini, gemini-2.5-flash-lite, llama-3.1-8b-instant)
+    #[arg(long, env = "OP1_RISK_MODEL")]
+    risk_model: Option<String>,
+    /// Optional API key for the AI risk model endpoint
+    #[arg(long, env = "OP1_RISK_API_KEY")]
+    risk_api_key: Option<String>,
     /// Path to append-only hash-chained JSONL audit log
     #[arg(long, env = "OP1_AUDIT_LOG")]
     audit_log: Option<PathBuf>,
@@ -105,6 +129,18 @@ struct UnlockArgs {
 }
 
 impl UnlockArgs {
+    fn daemon_client(&self) -> Result<Option<DaemonClient>> {
+        match &self.daemon {
+            Some(ep) => Ok(Some(DaemonClient::new(
+                ep,
+                self.daemon_token.clone(),
+                self.lease.clone(),
+                self.caller.clone(),
+            )?)),
+            None => Ok(None),
+        }
+    }
+
     fn resolve_password(&self) -> Result<Zeroizing<String>> {
         let input = SecretResolutionInput {
             label: "1Password master password",
@@ -162,6 +198,18 @@ impl UnlockArgs {
         if let Some(ref mode_str) = self.approval_mode {
             cfg.approval_mode = ApprovalMode::parse_str(mode_str)?;
         }
+        if let Some(ref profile_str) = self.guardrail_profile {
+            cfg.risk.profile = GuardrailProfile::parse(profile_str)?;
+        }
+        if let Some(ref url) = self.risk_model_url {
+            cfg.risk.model_url = Some(url.clone());
+        }
+        if let Some(ref m) = self.risk_model {
+            cfg.risk.model = Some(m.clone());
+        }
+        if let Some(ref key) = self.risk_api_key {
+            cfg.risk.api_key = Some(key.clone());
+        }
         let audit = match &self.audit_log {
             Some(path) => AuditLogger::open(path)
                 .with_context(|| format!("failed to open audit log {}", path.display()))?,
@@ -199,7 +247,7 @@ enum Commands {
         #[command(flatten)]
         unlock: UnlockArgs,
     },
-    /// List or search items (CLI)
+    /// List or search items (CLI), optionally filtering by vault, category, or tag
     Items {
         #[command(flatten)]
         unlock: UnlockArgs,
@@ -207,6 +255,42 @@ enum Commands {
         vault: Option<String>,
         #[arg(long)]
         query: Option<String>,
+        /// Filter by category UUID or friendly name (e.g. login, secure_note, ssh_key, api_credential)
+        #[arg(long)]
+        category: Option<String>,
+        /// Filter by tag glob pattern (e.g. dev, prod, ssh)
+        #[arg(long)]
+        tag: Option<String>,
+    },
+    /// Generate a live RFC 6238 TOTP one-time password code for an item (never exposes the TOTP seed)
+    Otp {
+        #[command(flatten)]
+        unlock: UnlockArgs,
+        /// Item UUID or exact title
+        item: String,
+        #[arg(long)]
+        vault: Option<String>,
+    },
+    /// Read plaintext notes (Secure Note or item notesPlain)
+    Note {
+        #[command(flatten)]
+        unlock: UnlockArgs,
+        /// Item UUID or exact title
+        item: String,
+        #[arg(long)]
+        vault: Option<String>,
+    },
+    /// Read SSH key metadata (public key, fingerprint, type); pass --include-private for private key
+    Ssh {
+        #[command(flatten)]
+        unlock: UnlockArgs,
+        /// Item UUID or exact title
+        item: String,
+        #[arg(long)]
+        vault: Option<String>,
+        /// Also include private_key (subject to RawReveal policy & risk guardrails)
+        #[arg(long, default_value_t = false)]
+        include_private: bool,
     },
     /// Get a single item or read a specific field (CLI)
     Get {
@@ -230,6 +314,66 @@ enum Commands {
         /// Command and arguments to execute with resolved secrets in environment
         #[arg(last = true, required = true)]
         command: Vec<String>,
+    },
+    /// Create a new encrypted item in an allowed vault (requires `write` policy mode)
+    Create {
+        #[command(flatten)]
+        unlock: UnlockArgs,
+        /// Target vault UUID or name
+        #[arg(long)]
+        vault: String,
+        /// Item title
+        #[arg(long)]
+        title: String,
+        /// Category UUID (default '102' API Credential)
+        #[arg(long, default_value = "102")]
+        category: String,
+        /// Optional plaintext notes
+        #[arg(long)]
+        notes: Option<String>,
+        /// Optional tags (comma-separated or repeated)
+        #[arg(long, value_delimiter = ',')]
+        tags: Vec<String>,
+        /// Concealed secret fields in `id=value` format (repeatable)
+        #[arg(long = "secret")]
+        secrets: Vec<String>,
+        /// Plaintext fields in `id=value` format (repeatable)
+        #[arg(long = "field")]
+        fields: Vec<String>,
+    },
+    /// Rotate a secret field on an existing item, saving prior value to passwordHistory (requires `write` policy mode)
+    Rotate {
+        #[command(flatten)]
+        unlock: UnlockArgs,
+        /// Item UUID or exact title
+        item: String,
+        /// Field id or label to rotate
+        #[arg(long)]
+        field: String,
+        #[arg(long)]
+        vault: Option<String>,
+        /// Optional new value (omit to auto-generate a high-entropy secret)
+        #[arg(long)]
+        value: Option<String>,
+        /// Generated secret length when --value is omitted (default 32, range 16-128)
+        #[arg(long, default_value_t = 32)]
+        length: usize,
+    },
+    /// Install, uninstall, or check background user service (macOS LaunchAgent / Linux systemd --user)
+    Service {
+        #[command(subcommand)]
+        action: ServiceSubcommand,
+    },
+    /// Launch lightweight macOS menu bar companion app (polls running daemon for status, pending approvals, leases, and Kill Switch)
+    Tray {
+        /// Running daemon endpoint (`http://127.0.0.1:8787` or `unix:///path/to/1pw-mcp.sock`)
+        #[arg(long, env = "OP1_DAEMON", default_value = "http://127.0.0.1:8787")]
+        endpoint: String,
+        #[arg(long, env = "OP1_API_TOKEN")]
+        token: Option<String>,
+        /// Poll interval in seconds
+        #[arg(long, default_value_t = 3)]
+        poll_secs: u64,
     },
     /// Run MCP JSON-RPC 2.0 server over stdio (for Claude/Cursor/T3 Code)
     McpStdio {
@@ -316,11 +460,14 @@ enum Commands {
         #[arg(long, env = "OP1_POLICY")]
         policy: Option<PathBuf>,
     },
-    /// Print ready-to-use MCP client configuration JSON (uses --keychain or --password-file, never plaintext secrets)
+    /// Print ready-to-use MCP client configuration JSON (uses --daemon, --keychain, or --password-file; never plaintext secrets)
     InstallMcp {
         /// Target client: claude-desktop | cursor | claude-code | t3-code
         #[arg(long, default_value = "claude-desktop")]
         client: String,
+        /// Optional running daemon endpoint (`unix:///path/to/1pw-mcp.sock` or `http://127.0.0.1:8787`) for shared cross-agent session leases
+        #[arg(long, env = "OP1_DAEMON")]
+        daemon: Option<String>,
         #[arg(long, env = "OP1_SNAPSHOT", default_value = "/path/to/vault.1pw.json")]
         snapshot: PathBuf,
         #[arg(long, env = "OP1_EMAIL", default_value = "you@example.com")]
@@ -333,6 +480,41 @@ enum Commands {
         #[arg(long, default_value_t = true)]
         keychain: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum ServiceSubcommand {
+    /// Install and start a user-level background daemon (macOS LaunchAgent / Linux systemd --user)
+    Install {
+        #[arg(long, env = "OP1_SNAPSHOT")]
+        snapshot: PathBuf,
+        #[arg(long, env = "OP1_EMAIL")]
+        email: String,
+        #[arg(long, env = "OP1_POLICY")]
+        policy: Option<PathBuf>,
+        #[arg(long, env = "OP1_AUDIT_LOG")]
+        audit_log: Option<PathBuf>,
+        /// Unix domain socket path (recommended on Unix for zero network exposure)
+        #[arg(long, env = "OP1_SOCKET")]
+        socket: Option<PathBuf>,
+        /// TCP bind address (used when --socket is not set)
+        #[arg(long, env = "OP1_BIND")]
+        bind: Option<String>,
+        #[arg(long, env = "OP1_ALLOW_VAULTS", value_delimiter = ',')]
+        allow_vaults: Vec<String>,
+        /// Use OS Keychain for credentials (default true)
+        #[arg(long, default_value_t = true)]
+        keychain: bool,
+        #[arg(long, env = "OP1_APPROVAL_MODE")]
+        approval_mode: Option<String>,
+        /// Print generated service file without installing/starting it
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+    },
+    /// Stop and remove the user-level background daemon
+    Uninstall,
+    /// Check whether the background service is installed and active
+    Status,
 }
 
 #[derive(Subcommand)]
@@ -439,6 +621,9 @@ enum AuditSubcommand {
 }
 
 async fn build_unlocked_broker(args: &UnlockArgs) -> Result<VaultBroker> {
+    if args.email.trim().is_empty() {
+        bail!("--email (or OP1_EMAIL) is required unless connecting via --daemon");
+    }
     let sk = args.resolve_secret_key()?;
     let password = args.resolve_password()?;
     let auk = AccountUnlockKey::new(&args.email, &password, sk);
@@ -454,15 +639,36 @@ async fn build_unlocked_broker(args: &UnlockArgs) -> Result<VaultBroker> {
         let snap = EncryptedSnapshot::load(snap_path)
             .with_context(|| format!("failed to load snapshot {}", snap_path.display()))?;
         broker
-            .unlock_from_snapshot(&auk, &snap, format!("snapshot:{}", snap_path.display()))
+            .unlock_from_snapshot_with_path(
+                &auk,
+                &snap,
+                format!("snapshot:{}", snap_path.display()),
+                Some(snap_path.clone()),
+            )
             .await?;
     } else if let Some(ref server_url) = args.server {
         broker.unlock_from_b5(server_url, &auk).await?;
     } else {
-        bail!("must provide either --snapshot <path> or --server <url>");
+        bail!("must provide either --snapshot <path>, --server <url>, or --daemon <endpoint>");
     }
 
     Ok(broker)
+}
+
+fn parse_kv_fields(raw: &[String], concealed: bool) -> Result<Vec<NewFieldSpec>> {
+    let mut out = Vec::new();
+    for entry in raw {
+        let (id, value) = entry
+            .split_once('=')
+            .with_context(|| format!("invalid field '{entry}': expected id=value"))?;
+        out.push(NewFieldSpec {
+            id: id.trim().to_string(),
+            label: id.trim().to_string(),
+            value: value.to_string(),
+            concealed,
+        });
+    }
+    Ok(out)
 }
 
 #[tokio::main]
@@ -515,46 +721,241 @@ async fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&status)?);
         }
         Commands::Vaults { unlock } => {
-            let broker = build_unlocked_broker(&unlock).await?;
-            broker
-                .policy()
-                .authorize(AuthzRequest {
-                    caller: unlock.caller.clone(),
-                    action: "cli_vaults".into(),
-                    vault: None,
-                    item: None,
-                    field: None,
-                    mode: AccessMode::Metadata,
-                    capability_token: unlock.lease.clone(),
-                })
-                .await?;
-            let vaults = broker.list_vaults().await?;
-            println!("{}", serde_json::to_string_pretty(&vaults)?);
+            if let Some(client) = unlock.daemon_client()? {
+                let vaults = client.get_json("/api/v1/vaults").await?;
+                println!("{}", serde_json::to_string_pretty(&vaults)?);
+            } else {
+                let broker = build_unlocked_broker(&unlock).await?;
+                broker
+                    .policy()
+                    .authorize(AuthzRequest {
+                        caller: unlock.caller.clone(),
+                        action: "cli_vaults".into(),
+                        vault: None,
+                        item: None,
+                        field: None,
+                        category: None,
+                        tags: vec![],
+                        mode: AccessMode::Metadata,
+                        capability_token: unlock.lease.clone(),
+                    })
+                    .await?;
+                let vaults = broker.list_vaults().await?;
+                println!("{}", serde_json::to_string_pretty(&vaults)?);
+            }
         }
         Commands::Items {
             unlock,
             vault,
             query,
+            category,
+            tag,
         } => {
-            let broker = build_unlocked_broker(&unlock).await?;
-            broker
-                .policy()
-                .authorize(AuthzRequest {
-                    caller: unlock.caller.clone(),
-                    action: "cli_items".into(),
-                    vault: vault.clone(),
-                    item: None,
-                    field: None,
-                    mode: AccessMode::Metadata,
-                    capability_token: unlock.lease.clone(),
-                })
-                .await?;
-            let items = match query.as_deref() {
-                Some(q) => broker.search_items(q, vault.as_deref()).await?,
-                None => broker.list_items(vault.as_deref()).await?,
-            };
-            let summaries: Vec<_> = items.iter().map(item_summary).collect();
-            println!("{}", serde_json::to_string_pretty(&summaries)?);
+            if let Some(client) = unlock.daemon_client()? {
+                let mut qs = Vec::new();
+                if let Some(v) = vault.as_deref() {
+                    qs.push(format!("vault={}", percent_encode(v)));
+                }
+                if let Some(q) = query.as_deref() {
+                    qs.push(format!("q={}", percent_encode(q)));
+                }
+                if let Some(c) = category.as_deref() {
+                    qs.push(format!("category={}", percent_encode(c)));
+                }
+                if let Some(t) = tag.as_deref() {
+                    qs.push(format!("tag={}", percent_encode(t)));
+                }
+                let path = if qs.is_empty() {
+                    "/api/v1/items".to_string()
+                } else {
+                    format!("/api/v1/items?{}", qs.join("&"))
+                };
+                let items = client.get_json(&path).await?;
+                println!("{}", serde_json::to_string_pretty(&items)?);
+            } else {
+                let broker = build_unlocked_broker(&unlock).await?;
+                broker
+                    .policy()
+                    .authorize(AuthzRequest {
+                        caller: unlock.caller.clone(),
+                        action: "cli_items".into(),
+                        vault: vault.clone(),
+                        item: None,
+                        field: None,
+                        category: category.clone(),
+                        tags: tag.clone().into_iter().collect(),
+                        mode: AccessMode::Metadata,
+                        capability_token: unlock.lease.clone(),
+                    })
+                    .await?;
+                let items = match query.as_deref() {
+                    Some(q) => {
+                        broker
+                            .search_items_filtered(
+                                q,
+                                vault.as_deref(),
+                                category.as_deref(),
+                                tag.as_deref(),
+                            )
+                            .await?
+                    }
+                    None => {
+                        broker
+                            .list_items_filtered(
+                                vault.as_deref(),
+                                category.as_deref(),
+                                tag.as_deref(),
+                            )
+                            .await?
+                    }
+                };
+                let summaries: Vec<_> = items.iter().map(item_summary).collect();
+                println!("{}", serde_json::to_string_pretty(&summaries)?);
+            }
+        }
+        Commands::Otp {
+            unlock,
+            item,
+            vault,
+        } => {
+            if let Some(client) = unlock.daemon_client()? {
+                let mut path = format!("/api/v1/items/{}/otp", percent_encode(&item));
+                if let Some(v) = vault.as_deref() {
+                    path.push_str(&format!("?vault={}", percent_encode(v)));
+                }
+                let resp = client.get_json(&path).await?;
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            } else {
+                let broker = build_unlocked_broker(&unlock).await?;
+                let it = broker.get_item(&item, vault.as_deref()).await?;
+                let resolved_vault = broker.vault_name_for_uuid(&it.vault_uuid).await.or(vault);
+                broker
+                    .policy()
+                    .authorize(AuthzRequest {
+                        caller: unlock.caller.clone(),
+                        action: "cli_get_otp".into(),
+                        vault: resolved_vault,
+                        item: Some(it.title.clone()),
+                        field: Some("otp".into()),
+                        category: Some(it.category_uuid.clone()),
+                        tags: item_tags(&it),
+                        mode: AccessMode::ReadField,
+                        capability_token: unlock.lease.clone(),
+                    })
+                    .await?;
+                let otp = generate_totp_for_item(&it)?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "item": it.title,
+                        "uuid": it.uuid,
+                        "otp": otp
+                    }))?
+                );
+            }
+        }
+        Commands::Note {
+            unlock,
+            item,
+            vault,
+        } => {
+            if let Some(client) = unlock.daemon_client()? {
+                let mut path = format!("/api/v1/items/{}/note", percent_encode(&item));
+                if let Some(v) = vault.as_deref() {
+                    path.push_str(&format!("?vault={}", percent_encode(v)));
+                }
+                let resp = client.get_json(&path).await?;
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            } else {
+                let broker = build_unlocked_broker(&unlock).await?;
+                let it = broker.get_item(&item, vault.as_deref()).await?;
+                let resolved_vault = broker.vault_name_for_uuid(&it.vault_uuid).await.or(vault);
+                broker
+                    .policy()
+                    .authorize(AuthzRequest {
+                        caller: unlock.caller.clone(),
+                        action: "cli_get_note".into(),
+                        vault: resolved_vault,
+                        item: Some(it.title.clone()),
+                        field: Some("notesPlain".into()),
+                        category: Some(it.category_uuid.clone()),
+                        tags: item_tags(&it),
+                        mode: AccessMode::ReadField,
+                        capability_token: unlock.lease.clone(),
+                    })
+                    .await?;
+                let note = extract_note(&it)
+                    .with_context(|| format!("no notes found on item '{}'", it.title))?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "item": it.title,
+                        "uuid": it.uuid,
+                        "categoryUuid": it.category_uuid,
+                        "tags": item_tags(&it),
+                        "notes": note
+                    }))?
+                );
+            }
+        }
+        Commands::Ssh {
+            unlock,
+            item,
+            vault,
+            include_private,
+        } => {
+            if let Some(client) = unlock.daemon_client()? {
+                let mut qs = Vec::new();
+                if let Some(v) = vault.as_deref() {
+                    qs.push(format!("vault={}", percent_encode(v)));
+                }
+                if include_private {
+                    qs.push("include_private=true".into());
+                }
+                let path = if qs.is_empty() {
+                    format!("/api/v1/items/{}/ssh", percent_encode(&item))
+                } else {
+                    format!(
+                        "/api/v1/items/{}/ssh?{}",
+                        percent_encode(&item),
+                        qs.join("&")
+                    )
+                };
+                let resp = client.get_json(&path).await?;
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            } else {
+                let broker = build_unlocked_broker(&unlock).await?;
+                let it = broker.get_item(&item, vault.as_deref()).await?;
+                let resolved_vault = broker.vault_name_for_uuid(&it.vault_uuid).await.or(vault);
+                let mode = if include_private {
+                    AccessMode::RawReveal
+                } else {
+                    AccessMode::ReadField
+                };
+                let field_name = if include_private {
+                    "private_key"
+                } else {
+                    "public_key"
+                };
+                broker
+                    .policy()
+                    .authorize(AuthzRequest {
+                        caller: unlock.caller.clone(),
+                        action: "cli_get_ssh_key".into(),
+                        vault: resolved_vault,
+                        item: Some(it.title.clone()),
+                        field: Some(field_name.into()),
+                        category: Some(it.category_uuid.clone()),
+                        tags: item_tags(&it),
+                        mode,
+                        capability_token: unlock.lease.clone(),
+                    })
+                    .await?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&extract_ssh_key_info(&it, include_private))?
+                );
+            }
         }
         Commands::Get {
             unlock,
@@ -563,75 +964,131 @@ async fn main() -> Result<()> {
             field,
             reveal,
         } => {
-            let broker = build_unlocked_broker(&unlock).await?;
-            let mut it = broker.get_item(&item, vault.as_deref()).await?;
-            let resolved_vault = broker.vault_name_for_uuid(&it.vault_uuid).await.or(vault);
-            if let Some(f) = field {
-                broker
-                    .policy()
-                    .authorize(AuthzRequest {
-                        caller: unlock.caller.clone(),
-                        action: "cli_get_field".into(),
-                        vault: resolved_vault,
-                        item: Some(it.title.clone()),
-                        field: Some(f.clone()),
-                        mode: AccessMode::ReadField,
-                        capability_token: unlock.lease.clone(),
-                    })
-                    .await?;
-                let val = extract_field(&it, &f)
-                    .with_context(|| format!("field '{f}' not found on item '{}'", it.title))?;
-                println!("{val}");
-            } else {
-                let mode = if reveal {
-                    AccessMode::RawReveal
+            if let Some(client) = unlock.daemon_client()? {
+                if let Some(f) = field {
+                    let mut path = format!(
+                        "/api/v1/items/{}/fields/{}",
+                        percent_encode(&item),
+                        percent_encode(&f)
+                    );
+                    if let Some(v) = vault.as_deref() {
+                        path.push_str(&format!("?vault={}", percent_encode(v)));
+                    }
+                    let resp = client.get_json(&path).await?;
+                    let val = resp
+                        .get("value")
+                        .and_then(|v| v.as_str())
+                        .context("daemon returned no value")?;
+                    println!("{val}");
                 } else {
-                    AccessMode::Metadata
-                };
-                broker
-                    .policy()
-                    .authorize(AuthzRequest {
-                        caller: unlock.caller.clone(),
-                        action: "cli_get_item".into(),
-                        vault: resolved_vault,
-                        item: Some(it.title.clone()),
-                        field: None,
-                        mode,
-                        capability_token: unlock.lease.clone(),
-                    })
-                    .await?;
-                if !reveal {
-                    redact_concealed(&mut it.details);
+                    let mut qs = Vec::new();
+                    if let Some(v) = vault.as_deref() {
+                        qs.push(format!("vault={}", percent_encode(v)));
+                    }
+                    if reveal {
+                        qs.push("reveal=true".to_string());
+                    }
+                    let path = if qs.is_empty() {
+                        format!("/api/v1/items/{}", percent_encode(&item))
+                    } else {
+                        format!("/api/v1/items/{}?{}", percent_encode(&item), qs.join("&"))
+                    };
+                    let resp = client.get_json(&path).await?;
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
                 }
-                println!("{}", serde_json::to_string_pretty(&it)?);
+            } else {
+                let broker = build_unlocked_broker(&unlock).await?;
+                let mut it = broker.get_item(&item, vault.as_deref()).await?;
+                let resolved_vault = broker.vault_name_for_uuid(&it.vault_uuid).await.or(vault);
+                if let Some(f) = field {
+                    broker
+                        .policy()
+                        .authorize(AuthzRequest {
+                            caller: unlock.caller.clone(),
+                            action: "cli_get_field".into(),
+                            vault: resolved_vault,
+                            item: Some(it.title.clone()),
+                            field: Some(f.clone()),
+                            category: Some(it.category_uuid.clone()),
+                            tags: item_tags(&it),
+                            mode: AccessMode::ReadField,
+                            capability_token: unlock.lease.clone(),
+                        })
+                        .await?;
+                    let val = extract_field(&it, &f)
+                        .with_context(|| format!("field '{f}' not found on item '{}'", it.title))?;
+                    println!("{val}");
+                } else {
+                    let mode = if reveal {
+                        AccessMode::RawReveal
+                    } else {
+                        AccessMode::Metadata
+                    };
+                    broker
+                        .policy()
+                        .authorize(AuthzRequest {
+                            caller: unlock.caller.clone(),
+                            action: "cli_get_item".into(),
+                            vault: resolved_vault,
+                            item: Some(it.title.clone()),
+                            field: None,
+                            category: Some(it.category_uuid.clone()),
+                            tags: item_tags(&it),
+                            mode,
+                            capability_token: unlock.lease.clone(),
+                        })
+                        .await?;
+                    if !reveal {
+                        redact_concealed(&mut it.details);
+                    }
+                    println!("{}", serde_json::to_string_pretty(&it)?);
+                }
             }
         }
         Commands::Run { unlock, command } => {
-            let broker = build_unlocked_broker(&unlock).await?;
             let mut resolved_env: Vec<(String, Zeroizing<String>)> = Vec::new();
-            for (k, v) in std::env::vars() {
-                if v.starts_with("op://") {
-                    let secret = resolve_op_uri_with_context(
-                        &broker,
-                        &v,
-                        &unlock.caller,
-                        AccessMode::BlindInject,
-                        unlock.lease.as_deref(),
-                    )
-                    .await
-                    .map_err(anyhow::Error::msg)
-                    .with_context(|| format!("failed to resolve env var {k}"))?;
-                    resolved_env.push((k, Zeroizing::new(secret)));
+            if let Some(client) = unlock.daemon_client()? {
+                for (k, v) in std::env::vars() {
+                    if v.starts_with("op://") {
+                        let secret = client
+                            .resolve_op_uri(&v)
+                            .await
+                            .with_context(|| format!("failed to resolve env var {k} via daemon"))?;
+                        resolved_env.push((k, Zeroizing::new(secret)));
+                    }
                 }
+            } else {
+                let broker = build_unlocked_broker(&unlock).await?;
+                for (k, v) in std::env::vars() {
+                    if v.starts_with("op://") {
+                        let secret = resolve_op_uri_with_context(
+                            &broker,
+                            &v,
+                            &unlock.caller,
+                            AccessMode::BlindInject,
+                            unlock.lease.as_deref(),
+                        )
+                        .await
+                        .map_err(anyhow::Error::msg)
+                        .with_context(|| format!("failed to resolve env var {k}"))?;
+                        resolved_env.push((k, Zeroizing::new(secret)));
+                    }
+                }
+                // Lock broker before spawning child process
+                broker.lock_by(&unlock.caller).await;
             }
-            // Lock broker before spawning child process
-            broker.lock_by(&unlock.caller).await;
             let (program, args) = command.split_first().context("command cannot be empty")?;
             let mut cmd = tokio::process::Command::new(program);
             cmd.args(args)
                 .stdin(std::process::Stdio::inherit())
                 .stdout(std::process::Stdio::inherit())
                 .stderr(std::process::Stdio::inherit());
+            // Scrub all OP1_* broker credentials & tokens so child processes NEVER inherit master secrets
+            for (k, _) in std::env::vars() {
+                if k.starts_with("OP1_") {
+                    cmd.env_remove(&k);
+                }
+            }
             for (k, v) in &resolved_env {
                 cmd.env(k, v.as_str());
             }
@@ -644,9 +1101,180 @@ async fn main() -> Result<()> {
                 std::process::exit(status.code().unwrap_or(1));
             }
         }
+        Commands::Create {
+            unlock,
+            vault,
+            title,
+            category,
+            notes,
+            tags,
+            secrets,
+            fields,
+        } => {
+            let mut all_fields = parse_kv_fields(&secrets, true)?;
+            all_fields.extend(parse_kv_fields(&fields, false)?);
+            if let Some(client) = unlock.daemon_client()? {
+                let resp = client
+                    .post_json(
+                        "/api/v1/items",
+                        &json!({
+                            "vault": vault,
+                            "title": title,
+                            "category": category,
+                            "notes": notes,
+                            "tags": tags,
+                            "fields": all_fields,
+                        }),
+                    )
+                    .await?;
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            } else {
+                let broker = build_unlocked_broker(&unlock).await?;
+                broker
+                    .policy()
+                    .authorize(AuthzRequest {
+                        caller: unlock.caller.clone(),
+                        action: "cli_create_item".into(),
+                        vault: Some(vault.clone()),
+                        item: Some(title.clone()),
+                        field: None,
+                        category: Some(category.clone()),
+                        tags: tags.clone(),
+                        mode: AccessMode::Write,
+                        capability_token: unlock.lease.clone(),
+                    })
+                    .await?;
+                let created = broker
+                    .create_item(&vault, &title, &category, all_fields, notes, tags)
+                    .await?;
+                println!("{}", serde_json::to_string_pretty(&item_summary(&created))?);
+            }
+        }
+        Commands::Rotate {
+            unlock,
+            item,
+            field,
+            vault,
+            value,
+            length,
+        } => {
+            if let Some(client) = unlock.daemon_client()? {
+                let resp = client
+                    .post_json(
+                        &format!("/api/v1/items/{}/rotate", percent_encode(&item)),
+                        &json!({
+                            "field": field,
+                            "vault": vault,
+                            "value": value,
+                            "length": length,
+                        }),
+                    )
+                    .await?;
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            } else {
+                let broker = build_unlocked_broker(&unlock).await?;
+                let existing = broker.get_item(&item, vault.as_deref()).await?;
+                let resolved_vault = broker
+                    .vault_name_for_uuid(&existing.vault_uuid)
+                    .await
+                    .or_else(|| vault.clone());
+                broker
+                    .policy()
+                    .authorize(AuthzRequest {
+                        caller: unlock.caller.clone(),
+                        action: "cli_rotate_field".into(),
+                        vault: resolved_vault,
+                        item: Some(existing.title.clone()),
+                        field: Some(field.clone()),
+                        category: Some(existing.category_uuid.clone()),
+                        tags: item_tags(&existing),
+                        mode: AccessMode::Write,
+                        capability_token: unlock.lease.clone(),
+                    })
+                    .await?;
+                let (updated, _) = broker
+                    .rotate_field(&item, vault.as_deref(), &field, value, length)
+                    .await?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "rotated": true,
+                        "uuid": updated.uuid,
+                        "title": updated.title,
+                        "field": field,
+                    }))?
+                );
+            }
+        }
+        Commands::Service { action } => match action {
+            ServiceSubcommand::Install {
+                snapshot,
+                email,
+                policy,
+                audit_log,
+                socket,
+                bind,
+                allow_vaults,
+                keychain,
+                approval_mode,
+                dry_run,
+            } => {
+                let bin = std::env::current_exe()
+                    .context("failed to determine current 1pw-mcp binary path")?;
+                let cfg = ServiceConfig {
+                    binary_path: bin.to_string_lossy().to_string(),
+                    snapshot,
+                    email,
+                    policy,
+                    audit_log,
+                    socket,
+                    bind,
+                    allow_vaults,
+                    use_keychain: keychain,
+                    approval_mode,
+                };
+                let (path, content) = install_service(&cfg, dry_run)?;
+                if dry_run {
+                    println!("{content}");
+                } else {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "installed": true,
+                            "path": path,
+                        }))?
+                    );
+                }
+            }
+            ServiceSubcommand::Uninstall => {
+                let path = uninstall_service()?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "uninstalled": true,
+                        "path": path,
+                    }))?
+                );
+            }
+            ServiceSubcommand::Status => {
+                let st = service_status()?;
+                println!("{}", serde_json::to_string_pretty(&st)?);
+            }
+        },
+        Commands::Tray {
+            endpoint,
+            token,
+            poll_secs,
+        } => {
+            run_tray(&endpoint, token.as_deref(), poll_secs)?;
+        }
         Commands::McpStdio { unlock } => {
-            let broker = build_unlocked_broker(&unlock).await?;
-            run_stdio(broker, unlock.caller, unlock.lease).await?;
+            if let Some(client) = unlock.daemon_client()? {
+                client.run_mcp_stdio_proxy().await?;
+            } else {
+                let broker = build_unlocked_broker(&unlock).await?;
+                run_stdio(broker, unlock.caller, unlock.lease).await?;
+            }
         }
         Commands::Serve {
             unlock,
@@ -791,18 +1419,22 @@ async fn main() -> Result<()> {
                     }
                 };
                 let digest = sha256_hex(&raw_token);
+                let quote = |s: &str| serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into());
                 let vaults_toml = vaults
                     .iter()
-                    .map(|v| format!("\"{v}\""))
+                    .map(|v| quote(v))
                     .collect::<Vec<_>>()
                     .join(", ");
                 let modes_toml = modes
                     .iter()
-                    .map(|m| format!("\"{m}\""))
+                    .map(|m| quote(m))
                     .collect::<Vec<_>>()
                     .join(", ");
                 let snippet = format!(
-                    "[[api_tokens]]\nname = \"{name}\"\nsha256 = \"{digest}\"\ncaller = \"{name}\"\nallowed_vaults = [{vaults_toml}]\nallowed_modes = [{modes_toml}]"
+                    "[[api_tokens]]\nname = {}\nsha256 = {}\ncaller = {}\nallowed_vaults = [{vaults_toml}]\nallowed_modes = [{modes_toml}]",
+                    quote(&name),
+                    quote(&digest),
+                    quote(&name)
                 );
                 println!(
                     "{}",
@@ -869,21 +1501,16 @@ async fn main() -> Result<()> {
             once,
             ttl,
         } => {
-            let url = format!(
-                "{}/api/v1/approvals/{}/approve",
-                broker_url.trim_end_matches('/'),
-                req_id
-            );
-            let client = reqwest::Client::new();
-            let mut req = client.post(&url).json(&json!({
-                "session": !once,
-                "ttl_secs": ttl
-            }));
-            if let Some(ref tok) = token {
-                req = req.bearer_auth(tok);
-            }
-            let resp = req.send().await?.error_for_status()?;
-            let body: serde_json::Value = resp.json().await?;
+            let client = DaemonClient::new(&broker_url, token, None, "cli-approve")?;
+            let body = client
+                .post_json(
+                    &format!("/api/v1/approvals/{}/approve", percent_encode(&req_id)),
+                    &json!({
+                        "session": !once,
+                        "ttl_secs": ttl
+                    }),
+                )
+                .await?;
             println!("{}", serde_json::to_string_pretty(&body)?);
         }
         Commands::Deny {
@@ -891,18 +1518,13 @@ async fn main() -> Result<()> {
             broker_url,
             token,
         } => {
-            let url = format!(
-                "{}/api/v1/approvals/{}/deny",
-                broker_url.trim_end_matches('/'),
-                req_id
-            );
-            let client = reqwest::Client::new();
-            let mut req = client.post(&url);
-            if let Some(ref tok) = token {
-                req = req.bearer_auth(tok);
-            }
-            let resp = req.send().await?.error_for_status()?;
-            let body: serde_json::Value = resp.json().await?;
+            let client = DaemonClient::new(&broker_url, token, None, "cli-deny")?;
+            let body = client
+                .post_json(
+                    &format!("/api/v1/approvals/{}/deny", percent_encode(&req_id)),
+                    &json!({}),
+                )
+                .await?;
             println!("{}", serde_json::to_string_pretty(&body)?);
         }
         Commands::Doctor {
@@ -971,6 +1593,7 @@ async fn main() -> Result<()> {
         }
         Commands::InstallMcp {
             client,
+            daemon,
             snapshot,
             email,
             policy,
@@ -982,25 +1605,30 @@ async fn main() -> Result<()> {
                 .and_then(|p| p.to_str().map(String::from))
                 .unwrap_or_else(|| "1pw-mcp".into());
             let mut env_map = serde_json::Map::new();
-            env_map.insert("OP1_SNAPSHOT".into(), json!(snapshot));
-            env_map.insert("OP1_EMAIL".into(), json!(email));
-            if keychain {
-                env_map.insert("OP1_KEYCHAIN".into(), json!("true"));
+            if let Some(ep) = daemon {
+                env_map.insert("OP1_DAEMON".into(), json!(ep));
+                env_map.insert("OP1_CALLER".into(), json!(client));
             } else {
-                env_map.insert(
-                    "OP1_PASSWORD_FILE".into(),
-                    json!("/secure/path/password.secret"),
-                );
-                env_map.insert(
-                    "OP1_SECRET_KEY_FILE".into(),
-                    json!("/secure/path/secret-key.secret"),
-                );
-            }
-            if let Some(p) = policy {
-                env_map.insert("OP1_POLICY".into(), json!(p));
-            }
-            if !allow_vaults.is_empty() {
-                env_map.insert("OP1_ALLOW_VAULTS".into(), json!(allow_vaults.join(",")));
+                env_map.insert("OP1_SNAPSHOT".into(), json!(snapshot));
+                env_map.insert("OP1_EMAIL".into(), json!(email));
+                if keychain {
+                    env_map.insert("OP1_KEYCHAIN".into(), json!("true"));
+                } else {
+                    env_map.insert(
+                        "OP1_PASSWORD_FILE".into(),
+                        json!("/secure/path/password.secret"),
+                    );
+                    env_map.insert(
+                        "OP1_SECRET_KEY_FILE".into(),
+                        json!("/secure/path/secret-key.secret"),
+                    );
+                }
+                if let Some(p) = policy {
+                    env_map.insert("OP1_POLICY".into(), json!(p));
+                }
+                if !allow_vaults.is_empty() {
+                    env_map.insert("OP1_ALLOW_VAULTS".into(), json!(allow_vaults.join(",")));
+                }
             }
             let entry = json!({
                 "command": bin,
@@ -1009,7 +1637,7 @@ async fn main() -> Result<()> {
             });
             let config = json!({
                 "client": client,
-                "note": "Paste into your MCP client config; credentials are loaded from OS Keychain or secret files (never plaintext).",
+                "note": "Paste into your MCP client config; credentials are loaded from the background daemon, OS Keychain, or secret files (never plaintext).",
                 "mcpServers": {
                     "1pw-mcp": entry
                 }

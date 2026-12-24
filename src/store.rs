@@ -35,18 +35,40 @@ impl EncryptedSnapshot {
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
+        use std::io::Write;
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
             std::fs::create_dir_all(parent)?;
         }
         let data = serde_json::to_string_pretty(self)?;
-        std::fs::write(path, data)?;
+        // Atomic write via sibling temp file created with 0600 permissions from birth (eliminates 0644 TOCTOU window)
+        let tmp_name = format!(
+            ".{}.tmp.{}",
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("snapshot"),
+            uuid::Uuid::new_v4()
+        );
+        let tmp_path = path.with_file_name(tmp_name);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create_new(true).write(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
         }
+        let write_res = (|| -> std::io::Result<()> {
+            let mut f = opts.open(&tmp_path)?;
+            f.write_all(data.as_bytes())?;
+            f.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e.into());
+        }
+        std::fs::rename(&tmp_path, path)?;
         Ok(())
     }
 
@@ -167,7 +189,8 @@ impl EncryptedSnapshot {
         let details = json!({
             "fields": [
                 { "id": "username", "label": "username", "type": "STRING", "value": "octocat" },
-                { "id": "token", "label": "credential", "type": "CONCEALED", "value": "ghp_demo_self_hosted_secret_token_12345" }
+                { "id": "token", "label": "credential", "type": "CONCEALED", "value": "ghp_demo_self_hosted_secret_token_12345" },
+                { "id": "otp", "label": "one-time password", "type": "OTP", "value": "otpauth://totp/GitHub:octocat?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&issuer=GitHub&digits=6&period=30" }
             ],
             "notesPlain": "Demo secret encrypted with 1Password B5 2SKD + RSA-OAEP + AES-256-GCM"
         });
@@ -190,6 +213,65 @@ impl EncryptedSnapshot {
             )?,
         };
 
+        // Sample Secure Note (category 003)
+        let note_overview = json!({
+            "title": "Dev Runbook Note",
+            "tags": ["dev", "notes"]
+        });
+        let note_details = json!({
+            "fields": [],
+            "notesPlain": "Deploy checklist: run cargo test, verify audit log, rotate staging token."
+        });
+        let note_item = EncryptedItem {
+            uuid: uuid::Uuid::new_v4().to_string(),
+            vault_uuid: vault_uuid.clone(),
+            category_uuid: "003".into(),
+            enc_overview: encrypt_aes256_gcm(
+                &vault_key,
+                &vault_uuid,
+                "b5+jwk+json",
+                &serde_json::to_vec(&note_overview)?,
+            )?,
+            enc_details: encrypt_aes256_gcm(
+                &vault_key,
+                &vault_uuid,
+                "b5+jwk+json",
+                &serde_json::to_vec(&note_details)?,
+            )?,
+        };
+
+        // Sample SSH Key (category 114)
+        let ssh_overview = json!({
+            "title": "Dev SSH Key",
+            "tags": ["dev", "ssh"]
+        });
+        let ssh_details = json!({
+            "fields": [
+                { "id": "public_key", "label": "public key", "type": "STRING", "value": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDemoPublicKeyForLocalTestingOnly dev@example.com" },
+                { "id": "private_key", "label": "private key", "type": "CONCEALED", "value": "-----BEGIN OPENSSH PRIVATE KEY-----\nDEMO_PRIVATE_KEY_MATERIAL\n-----END OPENSSH PRIVATE KEY-----" },
+                { "id": "fingerprint", "label": "fingerprint", "type": "STRING", "value": "SHA256:demoFingerprintForLocalTesting123456" },
+                { "id": "key_type", "label": "key type", "type": "STRING", "value": "ed25519" }
+            ],
+            "notesPlain": "Demo ed25519 SSH key for local agent testing"
+        });
+        let ssh_item = EncryptedItem {
+            uuid: uuid::Uuid::new_v4().to_string(),
+            vault_uuid: vault_uuid.clone(),
+            category_uuid: "114".into(),
+            enc_overview: encrypt_aes256_gcm(
+                &vault_key,
+                &vault_uuid,
+                "b5+jwk+json",
+                &serde_json::to_vec(&ssh_overview)?,
+            )?,
+            enc_details: encrypt_aes256_gcm(
+                &vault_key,
+                &vault_uuid,
+                "b5+jwk+json",
+                &serde_json::to_vec(&ssh_details)?,
+            )?,
+        };
+
         master_sym.zeroize();
         vault_key.zeroize();
         salt.zeroize();
@@ -200,7 +282,7 @@ impl EncryptedSnapshot {
             account_id: secret_key.account_id.clone(),
             keysets: vec![master_keyset],
             vaults: vec![vault],
-            items: vec![item],
+            items: vec![item, note_item, ssh_item],
         })
     }
 }

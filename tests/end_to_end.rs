@@ -26,7 +26,7 @@ async fn end_to_end_snapshot_broker_mcp_and_http() {
         .unwrap();
     assert!(status.unlocked);
     assert_eq!(status.vault_count, 1);
-    assert_eq!(status.item_count, 1);
+    assert_eq!(status.item_count, 3);
 
     // Search must match metadata values, NOT JSON keys like "tags" or "url"
     let no_false_pos = broker.search_items("tags", None).await.unwrap();
@@ -299,6 +299,7 @@ async fn policy_session_lease_webhooks_ui_and_audit_end_to_end() {
         approval_mode: ApprovalMode::Webhook,
         approval_timeout_secs: 5,
         public_base_url: Some("http://127.0.0.1:8787".into()),
+        risk: Default::default(),
         webhooks: vec![WebhookConfig {
             name: "test-hook".into(),
             kind: WebhookKind::Generic,
@@ -315,18 +316,26 @@ async fn policy_session_lease_webhooks_ui_and_audit_end_to_end() {
                 vaults: vec!["*".into()],
                 items: vec!["*".into()],
                 fields: vec!["*".into()],
+                paths: vec!["*".into()],
+                categories: vec!["*".into()],
+                tags: vec!["*".into()],
                 modes: vec![AccessMode::Metadata, AccessMode::Admin],
                 action: PolicyAction::Auto,
                 lease_ttl_secs: None,
+                max_risk: None,
             },
             PolicyRule {
                 name: "dev-session".into(),
                 vaults: vec!["Dev-Agents".into()],
                 items: vec!["*".into()],
                 fields: vec!["*".into()],
+                paths: vec!["*".into()],
+                categories: vec!["*".into()],
+                tags: vec!["*".into()],
                 modes: vec![AccessMode::ReadField],
                 action: PolicyAction::Session,
                 lease_ttl_secs: Some(600),
+                max_risk: None,
             },
         ],
     };
@@ -505,6 +514,7 @@ async fn multi_method_auth_and_signed_callback_end_to_end() {
         approval_mode: ApprovalMode::Webhook,
         approval_timeout_secs: 5,
         public_base_url: Some("http://127.0.0.1:8787".into()),
+        risk: Default::default(),
         webhooks: vec![],
         api_tokens: vec![ApiTokenConfig {
             name: "ci-metadata-only".into(),
@@ -520,18 +530,26 @@ async fn multi_method_auth_and_signed_callback_end_to_end() {
                 vaults: vec!["*".into()],
                 items: vec!["*".into()],
                 fields: vec!["*".into()],
+                paths: vec!["*".into()],
+                categories: vec!["*".into()],
+                tags: vec!["*".into()],
                 modes: vec![AccessMode::Metadata, AccessMode::Admin],
                 action: PolicyAction::Auto,
                 lease_ttl_secs: None,
+                max_risk: None,
             },
             PolicyRule {
                 name: "dev-session".into(),
                 vaults: vec!["Dev-Agents".into()],
                 items: vec!["*".into()],
                 fields: vec!["*".into()],
+                paths: vec!["*".into()],
+                categories: vec!["*".into()],
+                tags: vec!["*".into()],
                 modes: vec![AccessMode::ReadField],
                 action: PolicyAction::Session,
                 lease_ttl_secs: Some(600),
+                max_risk: None,
             },
         ],
     };
@@ -671,18 +689,548 @@ async fn multi_method_auth_and_signed_callback_end_to_end() {
         .as_secs()
         + 120;
     let sig = sign_approval_callback(lease_secret, &req_id, "approve_session", exp);
-    let cb_resp = client
+    // Step 1: GET renders confirmation HTML without mutating state (prevents link-preview auto-approval!)
+    let cb_get = client
         .get(format!(
             "{base}/api/v1/approvals/{req_id}/callback?decision=approve_session&exp={exp}&sig={sig}"
         ))
         .send()
         .await
         .unwrap();
-    assert_eq!(cb_resp.status(), 200);
+    assert_eq!(cb_get.status(), 200);
+    assert!(
+        cb_get
+            .text()
+            .await
+            .unwrap()
+            .contains("Confirm 1pw-mcp Action")
+    );
+
+    // Still pending after GET
+    let still_pending: serde_json::Value = client
+        .get(format!("{base}/api/v1/approvals"))
+        .bearer_auth("admin-tok")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(still_pending.as_array().unwrap().len(), 1);
+
+    // Step 2: POST actually executes the signed callback
+    let cb_post = client
+        .post(format!(
+            "{base}/api/v1/approvals/{req_id}/callback?decision=approve_session&exp={exp}&sig={sig}"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cb_post.status(), 200);
 
     let resolved_field: serde_json::Value = req_task.await.unwrap().json().await.unwrap();
     assert_eq!(
         resolved_field["value"],
         json!("ghp_demo_self_hosted_secret_token_12345")
     );
+}
+
+#[tokio::test]
+async fn daemon_client_http_uds_and_write_rotate_end_to_end() {
+    use onepw_mcp::audit::AuditLogger;
+    use onepw_mcp::client::DaemonClient;
+    use onepw_mcp::policy::{
+        AccessMode, ApprovalMode, PolicyAction, PolicyConfig, PolicyEngine, PolicyRule,
+    };
+
+    let tmp_snap =
+        std::env::temp_dir().join(format!("1pw-write-test-{}.1pw.json", uuid::Uuid::new_v4()));
+    let sk = SecretKey::generate();
+    let email = "agent@example.com";
+    let password = "correct-horse-battery-staple";
+    let snap = EncryptedSnapshot::create_demo(email, password, &sk, 1_000).unwrap();
+    snap.save(&tmp_snap).unwrap();
+
+    let cfg = PolicyConfig {
+        default_action: PolicyAction::Deny,
+        default_lease_ttl_secs: 600,
+        approval_mode: ApprovalMode::NonInteractive,
+        approval_timeout_secs: 5,
+        public_base_url: None,
+        risk: Default::default(),
+        webhooks: vec![],
+        api_tokens: vec![],
+        rules: vec![PolicyRule {
+            name: "dev-full".into(),
+            vaults: vec!["Dev-Agents".into()],
+            items: vec!["*".into()],
+            fields: vec!["*".into()],
+            paths: vec!["*".into()],
+            categories: vec!["*".into()],
+            tags: vec!["*".into()],
+            modes: vec![
+                AccessMode::Metadata,
+                AccessMode::ReadField,
+                AccessMode::BlindInject,
+                AccessMode::Write,
+                AccessMode::Admin,
+            ],
+            action: PolicyAction::Auto,
+            lease_ttl_secs: None,
+            max_risk: None,
+        }],
+    };
+    let engine = PolicyEngine::new(cfg, AuditLogger::in_memory(), None);
+    let auk = AccountUnlockKey::new(email, password, sk.clone());
+    let broker = VaultBroker::with_policy(vec!["Dev-Agents".into()], None, engine);
+    broker
+        .unlock_from_snapshot_with_path(&auk, &snap, "test-write", Some(tmp_snap.clone()))
+        .await
+        .unwrap();
+
+    // 1. Start HTTP daemon
+    let state = AppState::new(broker.clone(), Some("daemon-tok".into()));
+    let app = build_router(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let dc = DaemonClient::new(
+        &format!("http://{addr}"),
+        Some("daemon-tok".into()),
+        None,
+        "test-cli",
+    )
+    .unwrap();
+
+    // Create a new encrypted item via DaemonClient -> POST /api/v1/items
+    let created = dc
+        .post_json(
+            "/api/v1/items",
+            &json!({
+                "vault": "Dev-Agents",
+                "title": "Stripe Test Key",
+                "category": "102",
+                "tags": ["payments"],
+                "fields": [
+                    {"id": "credential", "label": "API Key", "value": "sk_test_initial_111", "concealed": true}
+                ]
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(created["title"], json!("Stripe Test Key"));
+
+    // Resolve via op:// URI through daemon
+    let initial_val = dc
+        .resolve_op_uri("op://Dev-Agents/Stripe Test Key/credential")
+        .await
+        .unwrap();
+    assert_eq!(initial_val, "sk_test_initial_111");
+
+    // Rotate secret via DaemonClient -> POST /api/v1/items/{id}/rotate
+    let rotated = dc
+        .post_json(
+            "/api/v1/items/Stripe%20Test%20Key/rotate",
+            &json!({
+                "field": "credential",
+                "vault": "Dev-Agents",
+                "value": "sk_test_rotated_222"
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rotated["rotated"], json!(true));
+
+    // Verify rotated value through daemon & MCP proxy
+    let after_val = dc
+        .resolve_op_uri("op://Dev-Agents/Stripe Test Key/credential")
+        .await
+        .unwrap();
+    assert_eq!(after_val, "sk_test_rotated_222");
+
+    let mcp_raw = dc
+        .post_mcp_raw(br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
+        .await
+        .unwrap()
+        .unwrap();
+    let mcp_json: serde_json::Value = serde_json::from_str(&mcp_raw).unwrap();
+    let tool_names: Vec<&str> = mcp_json["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(tool_names.contains(&"op_create_item"));
+    assert!(tool_names.contains(&"op_rotate_field"));
+
+    // Reload encrypted snapshot from disk and confirm new item + rotated secret + passwordHistory persisted!
+    let reloaded_snap = EncryptedSnapshot::load(&tmp_snap).unwrap();
+    let broker2 = VaultBroker::new(vec!["Dev-Agents".into()], None);
+    broker2
+        .unlock_from_snapshot(&auk, &reloaded_snap, "reload-check")
+        .await
+        .unwrap();
+    let reloaded_item = broker2
+        .get_item("Stripe Test Key", Some("Dev-Agents"))
+        .await
+        .unwrap();
+    assert_eq!(
+        extract_field(&reloaded_item, "credential").as_deref(),
+        Some("sk_test_rotated_222")
+    );
+    assert_eq!(
+        reloaded_item.details["passwordHistory"][0]["value"],
+        json!("sk_test_initial_111")
+    );
+
+    // 2. Also verify Unix Domain Socket DaemonClient on Unix
+    #[cfg(unix)]
+    {
+        let sock_path =
+            std::env::temp_dir().join(format!("1pw-uds-test-{}.sock", uuid::Uuid::new_v4()));
+        let uds_listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+        let uds_app = build_router(state);
+        tokio::spawn(async move {
+            axum::serve(uds_listener, uds_app).await.unwrap();
+        });
+        let uds_client = DaemonClient::new(
+            &format!("unix://{}", sock_path.display()),
+            Some("daemon-tok".into()),
+            None,
+            "uds-cli",
+        )
+        .unwrap();
+        let val = uds_client
+            .resolve_op_uri("op://Dev-Agents/Stripe Test Key/credential")
+            .await
+            .unwrap();
+        assert_eq!(val, "sk_test_rotated_222");
+        let _ = std::fs::remove_file(&sock_path);
+    }
+
+    let _ = std::fs::remove_file(&tmp_snap);
+}
+
+#[tokio::test]
+async fn security_hardening_risk_guardrails_and_rich_items_end_to_end() {
+    use axum::{Json, Router, routing::post};
+    use onepw_mcp::audit::AuditLogger;
+    use onepw_mcp::auth::{ApiTokenConfig, sha256_hex};
+    use onepw_mcp::client::DaemonClient;
+    use onepw_mcp::policy::{
+        AccessMode, ApprovalMode, PolicyAction, PolicyConfig, PolicyEngine, PolicyRule,
+        mint_capability_token,
+    };
+    use onepw_mcp::risk::{GuardrailProfile, RiskConfig};
+
+    // 1. Mock fast-model OpenAI-compatible risk scoring server
+    let mock_risk_app = Router::new().route(
+        "/v1/chat/completions",
+        post(|Json(body): Json<serde_json::Value>| async move {
+            let user_msg = body["messages"][1]["content"].as_str().unwrap_or("");
+            // Confirm raw secrets are NEVER sent to the fast risk model
+            assert!(!user_msg.contains("ghp_demo_self_hosted_secret_token_12345"));
+            assert!(!user_msg.contains("DEMO_PRIVATE_KEY_MATERIAL"));
+            // Return high risk (88) for private_key, low risk (12) otherwise
+            let (score, reason) = if user_msg.contains("private_key") {
+                (88, "SSH private key reveal requested")
+            } else {
+                (12, "routine dev read")
+            };
+            Json(json!({
+                "choices": [{
+                    "message": {
+                        "content": format!("{{\"score\":{score},\"reason\":\"{reason}\"}}")
+                    }
+                }]
+            }))
+        }),
+    );
+    let risk_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let risk_addr = risk_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(risk_listener, mock_risk_app).await.unwrap();
+    });
+
+    let lease_secret = "hardening-lease-secret";
+    let meta_tok = "op1_tok_meta_only_mcp";
+    let other_vault_tok = "op1_tok_other_vault";
+
+    let cfg = PolicyConfig {
+        default_action: PolicyAction::Deny,
+        default_lease_ttl_secs: 600,
+        approval_mode: ApprovalMode::NonInteractive,
+        approval_timeout_secs: 5,
+        public_base_url: None,
+        risk: RiskConfig {
+            enabled: true,
+            profile: GuardrailProfile::Guarded,
+            deny_critical: true,
+            model_url: Some(format!("http://{risk_addr}/v1/chat/completions")),
+            model: Some("fast-mock-model".into()),
+            api_key: None,
+            timeout_ms: 1500,
+            fail_closed: false,
+        },
+        webhooks: vec![],
+        api_tokens: vec![
+            ApiTokenConfig {
+                name: "meta-only".into(),
+                sha256: Some(sha256_hex(meta_tok)),
+                token: None,
+                caller: Some("meta-bot".into()),
+                allowed_vaults: vec!["Dev-Agents".into()],
+                allowed_modes: vec![AccessMode::Metadata],
+            },
+            ApiTokenConfig {
+                name: "other-vault-bot".into(),
+                sha256: Some(sha256_hex(other_vault_tok)),
+                token: None,
+                caller: Some("other-bot".into()),
+                allowed_vaults: vec!["Other-Vault".into()],
+                allowed_modes: vec![AccessMode::Metadata],
+            },
+        ],
+        rules: vec![
+            PolicyRule {
+                name: "meta-and-blind".into(),
+                vaults: vec!["*".into()],
+                items: vec!["*".into()],
+                fields: vec!["*".into()],
+                paths: vec!["*".into()],
+                categories: vec!["*".into()],
+                tags: vec!["*".into()],
+                modes: vec![AccessMode::Metadata, AccessMode::BlindInject],
+                action: PolicyAction::Auto,
+                lease_ttl_secs: None,
+                max_risk: None,
+            },
+            PolicyRule {
+                name: "dev-otp-note-sshpub".into(),
+                vaults: vec!["Dev-Agents".into()],
+                items: vec!["*".into()],
+                fields: vec!["otp".into(), "notesPlain".into(), "public_key".into()],
+                paths: vec!["*".into()],
+                categories: vec!["*".into()],
+                tags: vec!["*".into()],
+                modes: vec![AccessMode::ReadField],
+                action: PolicyAction::Auto,
+                lease_ttl_secs: None,
+                max_risk: None,
+            },
+            PolicyRule {
+                name: "ssh-private-auto-attempted".into(),
+                vaults: vec!["Dev-Agents".into()],
+                items: vec!["*".into()],
+                fields: vec!["private_key".into()],
+                paths: vec!["*".into()],
+                categories: vec!["ssh_key".into()],
+                tags: vec!["*".into()],
+                modes: vec![AccessMode::RawReveal],
+                action: PolicyAction::Auto,
+                lease_ttl_secs: None,
+                max_risk: None,
+            },
+        ],
+    };
+
+    let engine = PolicyEngine::new(cfg, AuditLogger::in_memory(), Some(lease_secret.into()));
+    let sk = SecretKey::generate();
+    let email = "agent@example.com";
+    let password = "correct-horse-battery-staple";
+    let snap = EncryptedSnapshot::create_demo(email, password, &sk, 1_000).unwrap();
+    let auk = AccountUnlockKey::new(email, password, sk);
+    let broker = VaultBroker::with_policy(vec!["Dev-Agents".into()], None, engine);
+    broker
+        .unlock_from_snapshot(&auk, &snap, "test-hardening")
+        .await
+        .unwrap();
+
+    let state = AppState::new(broker.clone(), Some("admin-tok".into()));
+    let app = build_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}");
+
+    // C1: Scoped metadata-only token CANNOT call op_read_field over POST /mcp
+    let mcp_denied: serde_json::Value = client
+        .post(format!("{base}/mcp"))
+        .header("X-API-Key", meta_tok)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "op_read_field",
+                "arguments": { "item": "GitHub Personal Access Token", "field": "credential" }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mcp_denied["result"]["isError"], json!(true));
+
+    // H3: Scoped token for Other-Vault gets empty vault & item lists (cannot enumerate Dev-Agents)
+    let other_vaults: serde_json::Value = client
+        .get(format!("{base}/api/v1/vaults"))
+        .header("X-API-Key", other_vault_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(other_vaults.as_array().unwrap().len(), 0);
+
+    // H12: /ui serves nonce-based CSP without 'unsafe-inline' in script-src
+    let ui_resp = client.get(format!("{base}/ui")).send().await.unwrap();
+    let csp = ui_resp
+        .headers()
+        .get("content-security-policy")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(csp.contains("script-src 'nonce-"));
+    assert!(!csp.contains("script-src 'unsafe-inline'"));
+
+    // H14: op_get_item(reveal=false) redacts notesPlain and OTP fields
+    let redacted_gh: serde_json::Value = client
+        .get(format!(
+            "{base}/api/v1/items/GitHub%20Personal%20Access%20Token"
+        ))
+        .bearer_auth("admin-tok")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(redacted_gh["details"]["notesPlain"], json!("[REDACTED]"));
+    assert_eq!(
+        redacted_gh["details"]["fields"][2]["value"],
+        json!("[REDACTED]")
+    );
+
+    // C4: BlindInject-only capability token works on POST /api/v1/inject/resolve (DaemonClient) but fails on read_field
+    let (blind_tok, _) = mint_capability_token(
+        lease_secret,
+        "blind-runner",
+        vec!["Dev-Agents".into()],
+        vec!["*".into()],
+        vec![AccessMode::BlindInject],
+        300,
+    )
+    .unwrap();
+    let dc_blind = DaemonClient::new(&base, None, Some(blind_tok.clone()), "blind-runner").unwrap();
+    let injected = dc_blind
+        .resolve_op_uri("op://Dev-Agents/GitHub Personal Access Token/credential")
+        .await
+        .unwrap();
+    assert_eq!(injected, "ghp_demo_self_hosted_secret_token_12345");
+    let read_denied = client
+        .get(format!(
+            "{base}/api/v1/items/GitHub%20Personal%20Access%20Token/fields/credential"
+        ))
+        .header("Authorization", format!("Lease {blind_tok}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(read_denied.status(), 403);
+
+    // Rich items: Live TOTP, Secure Note, SSH key metadata, and Category/Tag filters
+    let otp_resp: serde_json::Value = client
+        .get(format!(
+            "{base}/api/v1/items/GitHub%20Personal%20Access%20Token/otp"
+        ))
+        .bearer_auth("admin-tok")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let code = otp_resp["otp"]["code"]
+        .as_str()
+        .unwrap_or_else(|| panic!("expected otp.code in response, got: {otp_resp}"));
+    assert_eq!(code.len(), 6);
+    assert!(code.chars().all(|c| c.is_ascii_digit()));
+
+    let note_resp: serde_json::Value = client
+        .get(format!("{base}/api/v1/items/Dev%20Runbook%20Note/note"))
+        .bearer_auth("admin-tok")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        note_resp["notes"]
+            .as_str()
+            .unwrap()
+            .contains("Deploy checklist")
+    );
+
+    // SSH public key succeeds, but SSH private key is BLOCKED by GuardrailProfile::Guarded + fast-model Critical score (88)!
+    let ssh_pub: serde_json::Value = client
+        .get(format!("{base}/api/v1/items/Dev%20SSH%20Key/ssh"))
+        .bearer_auth("admin-tok")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        ssh_pub["public_key"]
+            .as_str()
+            .unwrap()
+            .starts_with("ssh-ed25519 ")
+    );
+    assert!(ssh_pub.get("private_key").is_none());
+
+    let ssh_priv_blocked = client
+        .get(format!(
+            "{base}/api/v1/items/Dev%20SSH%20Key/ssh?include_private=true"
+        ))
+        .bearer_auth("admin-tok")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ssh_priv_blocked.status(), 403);
+
+    // Category & tag filters
+    let ssh_only: serde_json::Value = client
+        .get(format!("{base}/api/v1/items?category=ssh_key"))
+        .bearer_auth("admin-tok")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ssh_only.as_array().unwrap().len(), 1);
+    assert_eq!(ssh_only[0]["title"], json!("Dev SSH Key"));
+
+    let runbook_only: serde_json::Value = client
+        .get(format!("{base}/api/v1/items?tag=notes"))
+        .bearer_auth("admin-tok")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(runbook_only.as_array().unwrap().len(), 1);
+    assert_eq!(runbook_only[0]["title"], json!("Dev Runbook Note"));
 }

@@ -1,7 +1,7 @@
 class OnepwMcp < Formula
   desc "Unofficial self-hosted 1Password (B5 / 2SKD / SRP-4096) client and MCP secret broker"
   homepage "https://github.com/hongkongkiwi-ai-lab/1pw-mcp-unofficial"
-  version "0.2.0"
+  version "0.3.0"
   license "MIT"
 
   on_macos do

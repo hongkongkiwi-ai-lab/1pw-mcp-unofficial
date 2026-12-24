@@ -113,19 +113,29 @@ pub fn resolve_secret(input: &SecretResolutionInput<'_>) -> Result<Option<Zeroiz
 }
 
 /// Execute a shell command that prints a secret to stdout (e.g. `pass show ...`, `sops -d ...`).
+/// Scrubs all `OP1_*` environment variables before spawning to prevent secret leakage into helper commands.
 pub fn run_secret_command(cmd: &str, label: &str) -> Result<Zeroizing<String>> {
     #[cfg(unix)]
-    let output = Command::new("sh")
-        .arg("-c")
-        .arg(cmd)
-        .stdin(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .output()
-        .map_err(|e| OpError::Protocol(format!("failed to run {label} command: {e}")))?;
+    let mut command = {
+        let mut c = Command::new("/bin/sh");
+        c.arg("-c").arg(cmd);
+        c
+    };
 
     #[cfg(windows)]
-    let output = Command::new("cmd")
-        .args(["/C", cmd])
+    let mut command = {
+        let mut c = Command::new("cmd");
+        c.args(["/C", cmd]);
+        c
+    };
+
+    for (k, _) in std::env::vars() {
+        if k.starts_with("OP1_") {
+            command.env_remove(&k);
+        }
+    }
+
+    let output = command
         .stdin(Stdio::inherit())
         .stderr(Stdio::inherit())
         .output()
@@ -159,12 +169,20 @@ fn keychain_account_key(account: &str, slot: CredentialSlot) -> String {
 
 /// Store a credential in the OS keychain (macOS Keychain, Linux Secret Service, Windows DPAPI).
 pub fn keychain_set(service: &str, account: &str, slot: CredentialSlot, value: &str) -> Result<()> {
+    if service.contains(['\r', '\n', '\0'])
+        || account.contains(['\r', '\n', '\0'])
+        || value.contains(['\r', '\n', '\0'])
+    {
+        return Err(OpError::Protocol(
+            "keychain service, account, and value must not contain CR, LF, or NUL bytes".into(),
+        ));
+    }
     let key = keychain_account_key(account, slot);
 
     #[cfg(target_os = "macos")]
     {
-        // Use `security -i` (stdin) so the secret never appears in `ps` CLI arguments.
-        let mut child = Command::new("security")
+        // Use `/usr/bin/security -i` (stdin) so the secret never appears in `ps` CLI arguments.
+        let mut child = Command::new("/usr/bin/security")
             .arg("-i")
             .stdin(Stdio::piped())
             .stdout(Stdio::null())

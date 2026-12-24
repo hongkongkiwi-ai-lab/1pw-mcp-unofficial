@@ -43,6 +43,12 @@ pub struct AuditEntry {
     pub lease_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk_score: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk_level: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk_engine: Option<String>,
     pub prev_sha256: String,
     pub entry_sha256: String,
 }
@@ -61,6 +67,12 @@ struct HashableAuditPayload<'a> {
     decision: &'a AuditDecision,
     lease_id: &'a Option<String>,
     reason: &'a Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    risk_score: &'a Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    risk_level: &'a Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    risk_engine: &'a Option<String>,
     prev_sha256: &'a str,
 }
 
@@ -78,6 +90,9 @@ fn compute_entry_hash(entry: &AuditEntry) -> String {
         decision: &entry.decision,
         lease_id: &entry.lease_id,
         reason: &entry.reason,
+        risk_score: &entry.risk_score,
+        risk_level: &entry.risk_level,
+        risk_engine: &entry.risk_engine,
         prev_sha256: &entry.prev_sha256,
     };
     let canonical = serde_json::to_vec(&payload).unwrap_or_default();
@@ -167,7 +182,43 @@ impl AuditLogger {
         lease_id: Option<String>,
         reason: Option<String>,
     ) -> AuditEntry {
-        let mut guard = self.inner.lock().expect("audit lock poisoned");
+        self.record_with_risk(
+            req_id,
+            caller,
+            action,
+            vault,
+            item,
+            field,
+            mode,
+            policy_rule,
+            decision,
+            lease_id,
+            reason,
+            None,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_with_risk(
+        &self,
+        req_id: impl Into<String>,
+        caller: impl Into<String>,
+        action: impl Into<String>,
+        vault: Option<String>,
+        item: Option<String>,
+        field: Option<String>,
+        mode: impl Into<String>,
+        policy_rule: impl Into<String>,
+        decision: AuditDecision,
+        lease_id: Option<String>,
+        reason: Option<String>,
+        risk_score: Option<u8>,
+        risk_level: Option<String>,
+        risk_engine: Option<String>,
+    ) -> AuditEntry {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let mut entry = AuditEntry {
             ts: Utc::now().to_rfc3339(),
             req_id: req_id.into(),
@@ -181,6 +232,9 @@ impl AuditLogger {
             decision,
             lease_id,
             reason,
+            risk_score,
+            risk_level,
+            risk_engine,
             prev_sha256: guard.last_hash.clone(),
             entry_sha256: String::new(),
         };
@@ -214,7 +268,14 @@ impl AuditLogger {
 }
 
 fn append_jsonl(path: &Path, entry: &AuditEntry) -> Result<()> {
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

@@ -1,20 +1,23 @@
 use crate::auth::{AuthIdentity, TokenVerifier};
-use crate::broker::VaultBroker;
+use crate::broker::{NewFieldSpec, VaultBroker, item_tags};
+use crate::crypto::jwe::b64url_encode;
 use crate::error::OpError;
 use crate::mcp::{
-    JsonRpcRequest, JsonRpcResponse, extract_field, handle_mcp_request_with_context, item_summary,
-    redact_concealed,
+    JsonRpcRequest, JsonRpcResponse, extract_field, extract_note, extract_ssh_key_info,
+    handle_mcp_request_with_auth, item_summary, redact_concealed, resolve_op_uri_with_auth,
 };
-use crate::policy::{AccessMode, ApprovalOutcome, AuthzRequest};
-use crate::ui::UI_HTML;
+use crate::otp::generate_totp_for_item;
+use crate::policy::{AccessMode, ApprovalOutcome, AuthzRequest, glob_match_ci};
+use crate::ui::render_ui_html;
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::{Path, Query, State},
-    http::{HeaderMap, StatusCode},
+    extract::{DefaultBodyLimit, Path, Query, State},
+    http::{HeaderMap, HeaderName, HeaderValue, StatusCode},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
+use rand::RngCore;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::net::SocketAddr;
@@ -60,25 +63,42 @@ fn check_csrf_headers(headers: &HeaderMap) -> Result<(), Response> {
             .into_response());
     }
     if let Some(origin) = headers.get("origin").and_then(|v| v.to_str().ok()) {
+        // Explicitly reject `Origin: null` (sandboxed iframe, data: URL, local file) and non-HTTP(S) schemes
         let origin_host = origin
             .strip_prefix("http://")
             .or_else(|| origin.strip_prefix("https://"))
-            .map(|rest| rest.split('/').next().unwrap_or(rest));
+            .map(|rest| rest.split('/').next().unwrap_or(rest))
+            .filter(|h| !h.is_empty());
         let req_host = headers.get("host").and_then(|v| v.to_str().ok());
-        if let (Some(oh), Some(rh)) = (origin_host, req_host)
-            && !oh.eq_ignore_ascii_case(rh)
-        {
-            return Err((
-                StatusCode::FORBIDDEN,
-                Json(json!({ "error": "origin mismatch blocked" })),
-            )
-                .into_response());
+        match (origin_host, req_host) {
+            (Some(oh), Some(rh)) if oh.eq_ignore_ascii_case(rh) => {}
+            _ => {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    Json(json!({ "error": "origin mismatch blocked" })),
+                )
+                    .into_response());
+            }
         }
     }
     Ok(())
 }
 
-fn check_auth(state: &AppState, headers: &HeaderMap) -> Result<AuthIdentity, Response> {
+fn sanitize_caller(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '@' | '/' | '-'))
+        .take(64)
+        .collect();
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+async fn check_auth(state: &AppState, headers: &HeaderMap) -> Result<AuthIdentity, Response> {
     check_csrf_headers(headers)?;
 
     // 1. Authorization: Bearer <tok> OR Authorization: Lease <tok>
@@ -92,7 +112,7 @@ fn check_auth(state: &AppState, headers: &HeaderMap) -> Result<AuthIdentity, Res
             return Ok(id);
         }
         if scheme.eq_ignore_ascii_case("lease")
-            && let Ok(claims) = state.broker.policy().verify_lease_identity(tok)
+            && let Ok(claims) = state.broker.policy().verify_lease_identity(tok).await
         {
             return Ok(AuthIdentity {
                 caller: claims.caller,
@@ -116,7 +136,11 @@ fn check_auth(state: &AppState, headers: &HeaderMap) -> Result<AuthIdentity, Res
 
     // 3. Standalone X-OP1-Lease capability token (allows scoped CI/agents without global API token)
     if let Some(lease_tok) = extract_lease_token(headers)
-        && let Ok(claims) = state.broker.policy().verify_lease_identity(&lease_tok)
+        && let Ok(claims) = state
+            .broker
+            .policy()
+            .verify_lease_identity(&lease_tok)
+            .await
     {
         return Ok(AuthIdentity {
             caller: claims.caller,
@@ -131,11 +155,10 @@ fn check_auth(state: &AppState, headers: &HeaderMap) -> Result<AuthIdentity, Res
         && let Some(user) = headers
             .get(hdr_name.as_str())
             .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .and_then(sanitize_caller)
     {
         return Ok(AuthIdentity {
-            caller: user.to_string(),
+            caller: user,
             method: "proxy_header",
             allowed_vaults: Vec::new(),
             allowed_modes: Vec::new(),
@@ -160,10 +183,10 @@ fn check_auth(state: &AppState, headers: &HeaderMap) -> Result<AuthIdentity, Res
 }
 
 fn require_admin_auth(id: &AuthIdentity) -> Result<(), Response> {
-    if id.method == "lease" {
+    if id.method == "lease" || id.method == "proxy_header" {
         return Err((
             StatusCode::FORBIDDEN,
-            Json(json!({ "error": "lease tokens cannot access admin endpoints" })),
+            Json(json!({ "error": "credential cannot access admin endpoints" })),
         )
             .into_response());
     }
@@ -194,7 +217,7 @@ fn enforce_identity_scope(
         && !id
             .allowed_vaults
             .iter()
-            .any(|p| p == "*" || crate::policy::glob_match_ci(p, v))
+            .any(|p| p == "*" || glob_match_ci(p, v))
     {
         return Err((
             StatusCode::FORBIDDEN,
@@ -205,6 +228,15 @@ fn enforce_identity_scope(
     Ok(())
 }
 
+fn vault_allowed_by_identity(id: &AuthIdentity, vault_name: &str, vault_uuid: &str) -> bool {
+    if id.allowed_vaults.is_empty() {
+        return true;
+    }
+    id.allowed_vaults
+        .iter()
+        .any(|p| glob_match_ci(p, vault_name) || glob_match_ci(p, vault_uuid))
+}
+
 fn extract_caller_for(headers: &HeaderMap, id: &AuthIdentity) -> String {
     if id.method == "scoped_token" || id.method == "lease" || id.method == "proxy_header" {
         // Cryptographically bound caller identity takes precedence over client-supplied header.
@@ -213,8 +245,7 @@ fn extract_caller_for(headers: &HeaderMap, id: &AuthIdentity) -> String {
     headers
         .get("x-op1-caller")
         .and_then(|v| v.to_str().ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+        .and_then(sanitize_caller)
         .unwrap_or_else(|| id.caller.clone())
 }
 
@@ -248,7 +279,46 @@ fn map_err(e: OpError) -> Response {
         OpError::Unauthorized(_) => StatusCode::FORBIDDEN,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
-    (status, Json(json!({ "error": e.to_string() }))).into_response()
+    let msg = if status == StatusCode::INTERNAL_SERVER_ERROR {
+        "internal server error".to_string()
+    } else {
+        e.to_string()
+    };
+    (status, Json(json!({ "error": msg }))).into_response()
+}
+
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+async fn authorize_admin_action(
+    state: &AppState,
+    headers: &HeaderMap,
+    auth_id: &AuthIdentity,
+    action: &str,
+) -> Result<(), Response> {
+    require_admin_auth(auth_id)?;
+    state
+        .broker
+        .policy()
+        .authorize(AuthzRequest {
+            caller: extract_caller_for(headers, auth_id),
+            action: action.into(),
+            vault: None,
+            item: None,
+            field: None,
+            category: None,
+            tags: vec![],
+            mode: AccessMode::Admin,
+            capability_token: extract_lease_token(headers),
+        })
+        .await
+        .map_err(map_err)?;
+    Ok(())
 }
 
 pub fn build_router(state: AppState) -> Router {
@@ -258,9 +328,14 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/status", get(api_status))
         .route("/api/v1/lock", post(api_lock))
         .route("/api/v1/vaults", get(api_vaults))
-        .route("/api/v1/items", get(api_items))
+        .route("/api/v1/items", get(api_items).post(api_create_item))
         .route("/api/v1/items/{id}", get(api_get_item))
         .route("/api/v1/items/{id}/fields/{field}", get(api_get_field))
+        .route("/api/v1/items/{id}/otp", get(api_get_otp))
+        .route("/api/v1/items/{id}/note", get(api_get_note))
+        .route("/api/v1/items/{id}/ssh", get(api_get_ssh_key))
+        .route("/api/v1/items/{id}/rotate", post(api_rotate_field))
+        .route("/api/v1/inject/resolve", post(api_inject_resolve))
         .route("/api/v1/leases", get(api_list_leases))
         .route("/api/v1/leases/revoke", post(api_revoke_leases))
         .route("/api/v1/approvals", get(api_list_approvals))
@@ -268,10 +343,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/approvals/{id}/deny", post(api_deny_pending))
         .route(
             "/api/v1/approvals/{id}/callback",
-            get(api_approval_callback),
+            get(api_approval_callback_get).post(api_approval_callback_post),
         )
         .route("/api/v1/audit", get(api_audit_tail))
         .route("/mcp", post(mcp_http))
+        .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
         .with_state(state)
 }
 
@@ -279,27 +355,42 @@ async fn health() -> impl IntoResponse {
     Json(json!({ "ok": true, "service": "1pw-mcp" }))
 }
 
-async fn ui_page() -> impl IntoResponse {
-    (
-        [
-            (
-                "content-security-policy",
-                "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'",
-            ),
-            ("x-frame-options", "DENY"),
-            ("x-content-type-options", "nosniff"),
-            ("referrer-policy", "no-referrer"),
-            ("cache-control", "no-store"),
-        ],
-        Html(UI_HTML),
-    )
+async fn ui_page() -> Response {
+    let mut nonce_bytes = [0u8; 16];
+    rand::thread_rng().fill_bytes(&mut nonce_bytes);
+    let nonce = b64url_encode(&nonce_bytes);
+    let csp = format!(
+        "default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-{nonce}'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'"
+    );
+    let mut resp = Html(render_ui_html(&nonce)).into_response();
+    let headers = resp.headers_mut();
+    if let Ok(v) = HeaderValue::from_str(&csp) {
+        headers.insert(HeaderName::from_static("content-security-policy"), v);
+    }
+    headers.insert(
+        HeaderName::from_static("x-frame-options"),
+        HeaderValue::from_static("DENY"),
+    );
+    headers.insert(
+        HeaderName::from_static("x-content-type-options"),
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        HeaderName::from_static("referrer-policy"),
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(
+        HeaderName::from_static("cache-control"),
+        HeaderValue::from_static("no-store"),
+    );
+    resp
 }
 
 async fn api_status(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, Response> {
-    check_auth(&state, &headers)?;
+    check_auth(&state, &headers).await?;
     let st = state.broker.status().await;
     Ok(Json(serde_json::to_value(st).unwrap()))
 }
@@ -308,8 +399,8 @@ async fn api_lock(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, Response> {
-    let id = check_auth(&state, &headers)?;
-    require_admin_auth(&id)?;
+    let id = check_auth(&state, &headers).await?;
+    authorize_admin_action(&state, &headers, &id, "api_lock").await?;
     let caller = extract_caller_for(&headers, &id);
     state.broker.lock_by(&caller).await;
     Ok(Json(json!({ "locked": true })))
@@ -319,7 +410,7 @@ async fn api_vaults(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, Response> {
-    let id = check_auth(&state, &headers)?;
+    let id = check_auth(&state, &headers).await?;
     enforce_identity_scope(&id, None, AccessMode::Metadata)?;
     state
         .broker
@@ -330,12 +421,21 @@ async fn api_vaults(
             vault: None,
             item: None,
             field: None,
+            category: None,
+            tags: vec![],
             mode: AccessMode::Metadata,
             capability_token: extract_lease_token(&headers),
         })
         .await
         .map_err(map_err)?;
-    let vaults = state.broker.list_vaults().await.map_err(map_err)?;
+    let vaults: Vec<_> = state
+        .broker
+        .list_vaults()
+        .await
+        .map_err(map_err)?
+        .into_iter()
+        .filter(|v| vault_allowed_by_identity(&id, &v.name, &v.uuid))
+        .collect();
     Ok(Json(serde_json::to_value(vaults).unwrap()))
 }
 
@@ -343,6 +443,8 @@ async fn api_vaults(
 struct ItemsQuery {
     vault: Option<String>,
     q: Option<String>,
+    category: Option<String>,
+    tag: Option<String>,
 }
 
 async fn api_items(
@@ -350,7 +452,7 @@ async fn api_items(
     headers: HeaderMap,
     Query(params): Query<ItemsQuery>,
 ) -> Result<Json<Value>, Response> {
-    let id = check_auth(&state, &headers)?;
+    let id = check_auth(&state, &headers).await?;
     enforce_identity_scope(&id, params.vault.as_deref(), AccessMode::Metadata)?;
     state
         .broker
@@ -361,6 +463,8 @@ async fn api_items(
             vault: params.vault.clone(),
             item: None,
             field: None,
+            category: params.category.clone(),
+            tags: params.tag.clone().into_iter().collect(),
             mode: AccessMode::Metadata,
             capability_token: extract_lease_token(&headers),
         })
@@ -369,17 +473,158 @@ async fn api_items(
     let items = match params.q.as_deref() {
         Some(q) if !q.is_empty() => state
             .broker
-            .search_items(q, params.vault.as_deref())
+            .search_items_filtered(
+                q,
+                params.vault.as_deref(),
+                params.category.as_deref(),
+                params.tag.as_deref(),
+            )
             .await
             .map_err(map_err)?,
         _ => state
             .broker
-            .list_items(params.vault.as_deref())
+            .list_items_filtered(
+                params.vault.as_deref(),
+                params.category.as_deref(),
+                params.tag.as_deref(),
+            )
             .await
             .map_err(map_err)?,
     };
-    let summaries: Vec<Value> = items.iter().map(item_summary).collect();
+    let mut summaries = Vec::new();
+    for it in &items {
+        let vname = state
+            .broker
+            .vault_name_for_uuid(&it.vault_uuid)
+            .await
+            .unwrap_or_default();
+        if vault_allowed_by_identity(&id, &vname, &it.vault_uuid) {
+            summaries.push(item_summary(it));
+        }
+    }
     Ok(Json(Value::Array(summaries)))
+}
+
+#[derive(Deserialize)]
+struct CreateItemBody {
+    vault: String,
+    title: String,
+    #[serde(default = "default_category")]
+    category: String,
+    notes: Option<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    fields: Vec<NewFieldSpec>,
+}
+
+fn default_category() -> String {
+    "102".into()
+}
+
+async fn api_create_item(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<CreateItemBody>,
+) -> Result<(StatusCode, Json<Value>), Response> {
+    let auth_id = check_auth(&state, &headers).await?;
+    enforce_identity_scope(&auth_id, Some(&body.vault), AccessMode::Write)?;
+    state
+        .broker
+        .policy()
+        .authorize(AuthzRequest {
+            caller: extract_caller_for(&headers, &auth_id),
+            action: "api_create_item".into(),
+            vault: Some(body.vault.clone()),
+            item: Some(body.title.clone()),
+            field: None,
+            category: Some(body.category.clone()),
+            tags: body.tags.clone(),
+            mode: AccessMode::Write,
+            capability_token: extract_lease_token(&headers),
+        })
+        .await
+        .map_err(map_err)?;
+    let created = state
+        .broker
+        .create_item(
+            &body.vault,
+            &body.title,
+            &body.category,
+            body.fields,
+            body.notes,
+            body.tags,
+        )
+        .await
+        .map_err(map_err)?;
+    Ok((StatusCode::CREATED, Json(item_summary(&created))))
+}
+
+#[derive(Deserialize)]
+struct RotateFieldBody {
+    field: String,
+    vault: Option<String>,
+    value: Option<String>,
+    #[serde(default = "default_rotate_len")]
+    length: usize,
+}
+
+fn default_rotate_len() -> usize {
+    32
+}
+
+async fn api_rotate_field(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<RotateFieldBody>,
+) -> Result<Json<Value>, Response> {
+    let auth_id = check_auth(&state, &headers).await?;
+    enforce_identity_scope(&auth_id, body.vault.as_deref(), AccessMode::Write)?;
+    let existing = state
+        .broker
+        .get_item(&id, body.vault.as_deref())
+        .await
+        .map_err(map_err)?;
+    let resolved_vault = state
+        .broker
+        .vault_name_for_uuid(&existing.vault_uuid)
+        .await
+        .or_else(|| body.vault.clone());
+    enforce_identity_scope(&auth_id, resolved_vault.as_deref(), AccessMode::Write)?;
+    state
+        .broker
+        .policy()
+        .authorize(AuthzRequest {
+            caller: extract_caller_for(&headers, &auth_id),
+            action: "api_rotate_field".into(),
+            vault: resolved_vault,
+            item: Some(existing.title.clone()),
+            field: Some(body.field.clone()),
+            category: Some(existing.category_uuid.clone()),
+            tags: item_tags(&existing),
+            mode: AccessMode::Write,
+            capability_token: extract_lease_token(&headers),
+        })
+        .await
+        .map_err(map_err)?;
+    let (updated, _) = state
+        .broker
+        .rotate_field(
+            &id,
+            body.vault.as_deref(),
+            &body.field,
+            body.value,
+            body.length,
+        )
+        .await
+        .map_err(map_err)?;
+    Ok(Json(json!({
+        "rotated": true,
+        "uuid": updated.uuid,
+        "title": updated.title,
+        "field": body.field,
+    })))
 }
 
 #[derive(Deserialize)]
@@ -395,7 +640,13 @@ async fn api_get_item(
     Path(id): Path<String>,
     Query(params): Query<GetItemQuery>,
 ) -> Result<Json<Value>, Response> {
-    let auth_id = check_auth(&state, &headers)?;
+    let auth_id = check_auth(&state, &headers).await?;
+    let mode = if params.reveal {
+        AccessMode::RawReveal
+    } else {
+        AccessMode::Metadata
+    };
+    enforce_identity_scope(&auth_id, params.vault.as_deref(), mode)?;
     let mut item = state
         .broker
         .get_item(&id, params.vault.as_deref())
@@ -406,11 +657,6 @@ async fn api_get_item(
         .vault_name_for_uuid(&item.vault_uuid)
         .await
         .or_else(|| params.vault.clone());
-    let mode = if params.reveal {
-        AccessMode::RawReveal
-    } else {
-        AccessMode::Metadata
-    };
     enforce_identity_scope(&auth_id, resolved_vault.as_deref(), mode)?;
     state
         .broker
@@ -421,6 +667,8 @@ async fn api_get_item(
             vault: resolved_vault,
             item: Some(item.title.clone()),
             field: None,
+            category: Some(item.category_uuid.clone()),
+            tags: item_tags(&item),
             mode,
             capability_token: extract_lease_token(&headers),
         })
@@ -443,7 +691,8 @@ async fn api_get_field(
     Path((id, field)): Path<(String, String)>,
     Query(params): Query<GetFieldQuery>,
 ) -> Result<Json<Value>, Response> {
-    let auth_id = check_auth(&state, &headers)?;
+    let auth_id = check_auth(&state, &headers).await?;
+    enforce_identity_scope(&auth_id, params.vault.as_deref(), AccessMode::ReadField)?;
     let item = state
         .broker
         .get_item(&id, params.vault.as_deref())
@@ -464,6 +713,8 @@ async fn api_get_field(
             vault: resolved_vault,
             item: Some(item.title.clone()),
             field: Some(field.clone()),
+            category: Some(item.category_uuid.clone()),
+            tags: item_tags(&item),
             mode: AccessMode::ReadField,
             capability_token: extract_lease_token(&headers),
         })
@@ -479,12 +730,195 @@ async fn api_get_field(
     })))
 }
 
+async fn api_get_otp(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(params): Query<GetFieldQuery>,
+) -> Result<Json<Value>, Response> {
+    let auth_id = check_auth(&state, &headers).await?;
+    enforce_identity_scope(&auth_id, params.vault.as_deref(), AccessMode::ReadField)?;
+    let item = state
+        .broker
+        .get_item(&id, params.vault.as_deref())
+        .await
+        .map_err(map_err)?;
+    let resolved_vault = state
+        .broker
+        .vault_name_for_uuid(&item.vault_uuid)
+        .await
+        .or_else(|| params.vault.clone());
+    enforce_identity_scope(&auth_id, resolved_vault.as_deref(), AccessMode::ReadField)?;
+    state
+        .broker
+        .policy()
+        .authorize(AuthzRequest {
+            caller: extract_caller_for(&headers, &auth_id),
+            action: "api_get_otp".into(),
+            vault: resolved_vault,
+            item: Some(item.title.clone()),
+            field: Some("otp".into()),
+            category: Some(item.category_uuid.clone()),
+            tags: item_tags(&item),
+            mode: AccessMode::ReadField,
+            capability_token: extract_lease_token(&headers),
+        })
+        .await
+        .map_err(map_err)?;
+    let otp = generate_totp_for_item(&item).map_err(map_err)?;
+    Ok(Json(json!({
+        "item": item.title,
+        "uuid": item.uuid,
+        "otp": otp
+    })))
+}
+
+async fn api_get_note(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(params): Query<GetFieldQuery>,
+) -> Result<Json<Value>, Response> {
+    let auth_id = check_auth(&state, &headers).await?;
+    enforce_identity_scope(&auth_id, params.vault.as_deref(), AccessMode::ReadField)?;
+    let item = state
+        .broker
+        .get_item(&id, params.vault.as_deref())
+        .await
+        .map_err(map_err)?;
+    let resolved_vault = state
+        .broker
+        .vault_name_for_uuid(&item.vault_uuid)
+        .await
+        .or_else(|| params.vault.clone());
+    enforce_identity_scope(&auth_id, resolved_vault.as_deref(), AccessMode::ReadField)?;
+    state
+        .broker
+        .policy()
+        .authorize(AuthzRequest {
+            caller: extract_caller_for(&headers, &auth_id),
+            action: "api_get_note".into(),
+            vault: resolved_vault,
+            item: Some(item.title.clone()),
+            field: Some("notesPlain".into()),
+            category: Some(item.category_uuid.clone()),
+            tags: item_tags(&item),
+            mode: AccessMode::ReadField,
+            capability_token: extract_lease_token(&headers),
+        })
+        .await
+        .map_err(map_err)?;
+    let note = extract_note(&item).ok_or_else(|| {
+        map_err(OpError::NotFound(format!(
+            "no notes on item '{}'",
+            item.title
+        )))
+    })?;
+    Ok(Json(json!({
+        "item": item.title,
+        "uuid": item.uuid,
+        "categoryUuid": item.category_uuid,
+        "tags": item_tags(&item),
+        "notes": note
+    })))
+}
+
+#[derive(Deserialize)]
+struct GetSshQuery {
+    vault: Option<String>,
+    #[serde(default)]
+    include_private: bool,
+}
+
+async fn api_get_ssh_key(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(params): Query<GetSshQuery>,
+) -> Result<Json<Value>, Response> {
+    let auth_id = check_auth(&state, &headers).await?;
+    let mode = if params.include_private {
+        AccessMode::RawReveal
+    } else {
+        AccessMode::ReadField
+    };
+    let field_name = if params.include_private {
+        "private_key"
+    } else {
+        "public_key"
+    };
+    enforce_identity_scope(&auth_id, params.vault.as_deref(), mode)?;
+    let item = state
+        .broker
+        .get_item(&id, params.vault.as_deref())
+        .await
+        .map_err(map_err)?;
+    let resolved_vault = state
+        .broker
+        .vault_name_for_uuid(&item.vault_uuid)
+        .await
+        .or_else(|| params.vault.clone());
+    enforce_identity_scope(&auth_id, resolved_vault.as_deref(), mode)?;
+    state
+        .broker
+        .policy()
+        .authorize(AuthzRequest {
+            caller: extract_caller_for(&headers, &auth_id),
+            action: "api_get_ssh_key".into(),
+            vault: resolved_vault,
+            item: Some(item.title.clone()),
+            field: Some(field_name.into()),
+            category: Some(item.category_uuid.clone()),
+            tags: item_tags(&item),
+            mode,
+            capability_token: extract_lease_token(&headers),
+        })
+        .await
+        .map_err(map_err)?;
+    Ok(Json(extract_ssh_key_info(&item, params.include_private)))
+}
+
+#[derive(Deserialize)]
+struct InjectResolveBody {
+    uri: String,
+}
+
+/// Dedicated BlindInject endpoint for `1pw-mcp run --daemon ...` so blind-inject-only tokens
+/// never need `read_field` permission.
+async fn api_inject_resolve(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<InjectResolveBody>,
+) -> Result<Json<Value>, Response> {
+    let auth_id = check_auth(&state, &headers).await?;
+    let caller = extract_caller_for(&headers, &auth_id);
+    let lease = extract_lease_token(&headers);
+    let val = resolve_op_uri_with_auth(
+        &state.broker,
+        &body.uri,
+        &caller,
+        AccessMode::BlindInject,
+        lease.as_deref(),
+        Some(&auth_id),
+    )
+    .await
+    .map_err(|msg| {
+        let status = if msg.contains("not found") {
+            StatusCode::NOT_FOUND
+        } else {
+            StatusCode::FORBIDDEN
+        };
+        (status, Json(json!({ "error": msg }))).into_response()
+    })?;
+    Ok(Json(json!({ "value": val })))
+}
+
 async fn api_list_leases(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, Response> {
-    let auth_id = check_auth(&state, &headers)?;
-    require_admin_auth(&auth_id)?;
+    let auth_id = check_auth(&state, &headers).await?;
+    authorize_admin_action(&state, &headers, &auth_id, "api_list_leases").await?;
     let leases = state.broker.policy().list_leases().await;
     Ok(Json(serde_json::to_value(leases).unwrap()))
 }
@@ -502,8 +936,8 @@ async fn api_revoke_leases(
     headers: HeaderMap,
     Json(body): Json<RevokeLeaseBody>,
 ) -> Result<Json<Value>, Response> {
-    let auth_id = check_auth(&state, &headers)?;
-    require_admin_auth(&auth_id)?;
+    let auth_id = check_auth(&state, &headers).await?;
+    authorize_admin_action(&state, &headers, &auth_id, "api_revoke_leases").await?;
     if !body.all
         && let Some(id) = body.id
     {
@@ -519,8 +953,8 @@ async fn api_list_approvals(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, Response> {
-    let auth_id = check_auth(&state, &headers)?;
-    require_admin_auth(&auth_id)?;
+    let auth_id = check_auth(&state, &headers).await?;
+    authorize_admin_action(&state, &headers, &auth_id, "api_list_approvals").await?;
     let pending = state.broker.policy().list_pending().await;
     Ok(Json(serde_json::to_value(pending).unwrap()))
 }
@@ -543,8 +977,8 @@ async fn api_approve_pending(
     Path(id): Path<String>,
     body: Option<Json<ApproveBody>>,
 ) -> Result<Json<Value>, Response> {
-    let auth_id = check_auth(&state, &headers)?;
-    require_admin_auth(&auth_id)?;
+    let auth_id = check_auth(&state, &headers).await?;
+    authorize_admin_action(&state, &headers, &auth_id, "api_approve_pending").await?;
     let (session, ttl) = match body {
         Some(Json(b)) => (
             b.session,
@@ -575,8 +1009,8 @@ async fn api_deny_pending(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, Response> {
-    let auth_id = check_auth(&state, &headers)?;
-    require_admin_auth(&auth_id)?;
+    let auth_id = check_auth(&state, &headers).await?;
+    authorize_admin_action(&state, &headers, &auth_id, "api_deny_pending").await?;
     let resolved = state
         .broker
         .policy()
@@ -598,13 +1032,31 @@ struct CallbackQuery {
     decision: String,
     exp: u64,
     sig: String,
-    #[serde(default)]
-    ttl_secs: Option<u64>,
 }
 
-/// Signed one-tap webhook approve/deny callback endpoint.
-/// Verified via HMAC-SHA256 (`OP1_LEASE_SECRET`) + expiry timestamp; no Bearer header required.
-async fn api_approval_callback(
+fn callback_html_response(status: StatusCode, body_html: String) -> Response {
+    (
+        status,
+        [
+            (
+                "content-security-policy",
+                "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'",
+            ),
+            ("x-frame-options", "DENY"),
+            ("x-content-type-options", "nosniff"),
+            ("referrer-policy", "no-referrer"),
+            ("cache-control", "no-store"),
+        ],
+        Html(format!(
+            "<!doctype html><html><head><meta charset=\"utf-8\"><title>1pw-mcp</title></head><body style=\"font-family:system-ui;background:#0d1117;color:#e6edf3;padding:32px;max-width:600px;margin:auto\">{body_html}</body></html>"
+        )),
+    )
+        .into_response()
+}
+
+/// Step 1 (GET): Render an HTML confirmation form for signed webhook links.
+/// Never mutates state on GET so Slack/Telegram/ntfy/email link prefetchers cannot auto-approve.
+async fn api_approval_callback_get(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Query(q): Query<CallbackQuery>,
@@ -620,8 +1072,75 @@ async fn api_approval_callback(
         )
             .into_response();
     }
-    let ttl = q
-        .ttl_secs
+    let label = match q.decision.as_str() {
+        "approve_session" => "Approve (Session Lease)",
+        "approve_once" => "Approve (Once)",
+        "deny" => "Deny",
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "invalid decision" })),
+            )
+                .into_response();
+        }
+    };
+    let summary = state.broker.policy().get_pending_summary(&id).await;
+    let esc_id = html_escape(&id);
+    let esc_dec = html_escape(&q.decision);
+    let esc_sig = html_escape(&q.sig);
+    let detail_html = match summary {
+        Some(s) => format!(
+            "<p>Caller: <code>{}</code> | Mode: <code>{}</code> | Risk: <strong>{} ({})</strong></p><p>Target: <code>{} / {} / {}</code></p>",
+            html_escape(&s.caller),
+            html_escape(s.mode.as_str()),
+            html_escape(&s.risk_level),
+            s.risk_score,
+            html_escape(s.vault.as_deref().unwrap_or("*")),
+            html_escape(s.item.as_deref().unwrap_or("*")),
+            html_escape(s.field.as_deref().unwrap_or("*")),
+        ),
+        None => "<p>This request was already resolved or expired.</p>".to_string(),
+    };
+    let btn_color = if q.decision == "deny" {
+        "#da3633"
+    } else {
+        "#238636"
+    };
+    let body = format!(
+        "<h2>Confirm 1pw-mcp Action</h2>{detail_html}<form method=\"POST\" action=\"/api/v1/approvals/{esc_id}/callback?decision={esc_dec}&amp;exp={}&amp;sig={esc_sig}\"><button type=\"submit\" style=\"background:{btn_color};color:#fff;border:0;padding:10px 18px;border-radius:6px;font-size:1rem;cursor:pointer\">Confirm: {label}</button></form>",
+        q.exp
+    );
+    callback_html_response(StatusCode::OK, body)
+}
+
+/// Step 2 (POST): Execute the signed webhook approve/deny decision.
+/// TTL is taken strictly from the pending request's policy rule (never from untrusted query params).
+async fn api_approval_callback_post(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(q): Query<CallbackQuery>,
+) -> Response {
+    if let Err(resp) = check_csrf_headers(&headers) {
+        return resp;
+    }
+    if let Err(e) = state
+        .broker
+        .policy()
+        .verify_callback(&id, &q.decision, q.exp, &q.sig)
+    {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response();
+    }
+    let ttl = state
+        .broker
+        .policy()
+        .get_pending_summary(&id)
+        .await
+        .map(|s| s.suggested_ttl_secs)
         .unwrap_or(state.broker.policy().config().default_lease_ttl_secs);
     let (outcome, label) = match q.decision.as_str() {
         "approve_session" => (
@@ -644,28 +1163,13 @@ async fn api_approval_callback(
     } else {
         StatusCode::NOT_FOUND
     };
+    let esc_id = html_escape(&id);
     let msg = if resolved {
-        format!("1pw-mcp request {id}: {label}.")
+        format!("<h2>1pw-mcp request {esc_id}: {label}.</h2>")
     } else {
-        format!("1pw-mcp request {id} was already resolved or expired.")
+        format!("<h2>1pw-mcp request {esc_id} was already resolved or expired.</h2>")
     };
-    let html = format!(
-        "<!doctype html><html><head><meta charset=\"utf-8\"><title>1pw-mcp</title></head><body style=\"font-family:system-ui;background:#0d1117;color:#e6edf3;padding:32px\"><h2>{msg}</h2></body></html>"
-    );
-    (
-        status,
-        [
-            (
-                "content-security-policy",
-                "default-src 'none'; style-src 'unsafe-inline'",
-            ),
-            ("x-frame-options", "DENY"),
-            ("x-content-type-options", "nosniff"),
-            ("cache-control", "no-store"),
-        ],
-        Html(html),
-    )
-        .into_response()
+    callback_html_response(status, msg)
 }
 
 #[derive(Deserialize)]
@@ -683,8 +1187,8 @@ async fn api_audit_tail(
     headers: HeaderMap,
     Query(params): Query<AuditQuery>,
 ) -> Result<Json<Value>, Response> {
-    let auth_id = check_auth(&state, &headers)?;
-    require_admin_auth(&auth_id)?;
+    let auth_id = check_auth(&state, &headers).await?;
+    authorize_admin_action(&state, &headers, &auth_id, "api_audit_tail").await?;
     let entries = state.broker.policy().audit_tail(params.limit.min(500));
     Ok(Json(serde_json::to_value(entries).unwrap()))
 }
@@ -695,7 +1199,7 @@ async fn mcp_http(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, Response> {
-    let auth_id = check_auth(&state, &headers)?;
+    let auth_id = check_auth(&state, &headers).await?;
     let req: JsonRpcRequest = match serde_json::from_slice(&body) {
         Ok(r) => r,
         Err(e) => {
@@ -709,7 +1213,15 @@ async fn mcp_http(
     };
     let caller = extract_caller_for(&headers, &auth_id);
     let lease = extract_lease_token(&headers);
-    match handle_mcp_request_with_context(&state.broker, req, &caller, lease.as_deref()).await {
+    match handle_mcp_request_with_auth(
+        &state.broker,
+        req,
+        &caller,
+        lease.as_deref(),
+        Some(&auth_id),
+    )
+    .await
+    {
         Some(resp) => Ok((StatusCode::OK, Json(resp)).into_response()),
         None => Ok(StatusCode::ACCEPTED.into_response()),
     }
@@ -739,6 +1251,9 @@ pub async fn serve_uds(socket_path: &std::path::Path, state: AppState) -> std::i
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent)?;
+        if parent != std::path::Path::new("/tmp") && parent != std::path::Path::new("/var/tmp") {
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
     }
     if socket_path.exists() {
         let _ = std::fs::remove_file(socket_path);

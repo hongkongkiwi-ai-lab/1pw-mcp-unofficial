@@ -25,7 +25,16 @@ Because this tool handles Master Passwords, Secret Keys, and decrypted vault ite
   - Bearer token verification compares `SHA-256` digests in constant time (`subtle::ConstantTimeEq`) to prevent timing and length side-channels.
   - Encrypted snapshot files and JSONL audit logs are written with `0o600` permissions on Unix.
   - Credentials can be supplied via `--password-file` / `--secret-key-file` (e.g., Docker/systemd secrets) or environment variables rather than CLI arguments (which appear in `ps`).
-- **Tiered Policy, Session Leases & Approvals**:
+- **Risk Analysis & Guardrail Profiles**:
+  - Every authorization request is scored `0–100` (`low`, `medium`, `high`, `critical`) by a deterministic baseline engine plus an optional fast OpenAI-compatible AI model (`OP1_RISK_MODEL_URL`, `OP1_RISK_MODEL`) that **only receives non-secret metadata** (caller, action, mode, vault, item title, category, tags, field name).
+  - Monotonic guardrail profiles (`read_only`, `strict`, `guarded`, `auto`, `full`) can only escalate or deny actions — neither AI risk scores nor guardrails can ever weaken a policy `deny` or downgrade `always`.
+- **Hardened Runtime & Process Controls**:
+  - `1pw-mcp run`, `auth` command providers, macOS `osascript`/`swift`, and `tray` explicitly scrub all `OP1_*` environment variables before spawning child processes and invoke OS utilities via absolute paths.
+  - Snapshots (`store.rs`), service unit files (`service.rs`), and audit logs (`audit.rs`) are created atomically with `0o600` permissions on open (no `0644 -> 0600` TOCTOU window).
+  - `/ui` Control Plane uses pure DOM construction (`document.createElement` / `textContent`) with per-request CSP nonces (`script-src 'nonce-...'`, no `'unsafe-inline'`).
+  - One-tap webhook callbacks use a two-step flow (`GET` renders an HTML-escaped confirmation form, `POST` executes the signed HMAC callback with length-prefixed canonical payloads and policy-derived TTLs) so Slack/Telegram/email link-preview prefetchers cannot auto-approve requests.
+  - Outgoing webhooks block non-HTTP(S) schemes, cloud metadata SSRF hosts (`169.254.169.254`, `fd00:ec2::254`, `metadata.google.internal`), and redirects.
+  - Scoped API tokens (`[[api_tokens]]`) and `OP1_LEASE` capability tokens are strictly enforced across both REST (`/api/v1/*`) and Streamable HTTP MCP (`/mcp`), with JTI revocation support and dedicated `BlindInject` (`/api/v1/inject/resolve`) isolation.
   - `policy.toml` defaults to `default_action = "deny"` (fail-closed) and separates `metadata`, `blind_inject`, `read_field`, `raw_reveal`, and `admin` modes.
   - `session` rules approve once and mint an in-memory scoped lease (revoked automatically on TTL expiry, `POST /api/v1/leases/revoke`, `op_lock`, or `SIGINT`/`SIGTERM`).
   - `OP1_LEASE` capability tokens are HMAC-SHA256 signed (`v1.<payload>.<sig>`) and verified in constant time for unattended non-interactive runs.

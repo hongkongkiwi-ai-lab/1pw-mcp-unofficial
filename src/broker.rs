@@ -2,15 +2,31 @@ use crate::crypto::auk::AccountUnlockKey;
 use crate::crypto::keyset::Keyring;
 use crate::error::{OpError, Result};
 use crate::policy::PolicyEngine;
-use crate::protocol::b5::{B5Client, DecryptedItem, DecryptedVault, decrypt_item, decrypt_vault};
+use crate::protocol::b5::{
+    B5Client, DecryptedItem, DecryptedVault, EncryptedItem, decrypt_item, decrypt_vault,
+};
 use crate::store::EncryptedSnapshot;
-use serde::Serialize;
-use serde_json::Value;
+use chrono::Utc;
+use rand::Rng;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
+use uuid::Uuid;
 use zeroize::Zeroize;
+
+/// Input specification for a field when creating a new item.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NewFieldSpec {
+    pub id: String,
+    pub label: String,
+    pub value: String,
+    #[serde(default)]
+    pub concealed: bool,
+}
 
 #[derive(Clone, Debug, Serialize)]
 pub struct BrokerStatus {
@@ -24,21 +40,22 @@ pub struct BrokerStatus {
 
 struct UnlockedState {
     source: String,
-    #[allow(dead_code)]
     keyring: Keyring,
     vaults: HashMap<String, DecryptedVault>,
     items: HashMap<String, DecryptedItem>,
+    snapshot: Option<EncryptedSnapshot>,
+    snapshot_path: Option<PathBuf>,
     expires_at: Option<Instant>,
 }
 
 impl Drop for UnlockedState {
     fn drop(&mut self) {
         self.source.zeroize();
-        for (_, v) in self.vaults.iter_mut() {
+        for v in self.vaults.values_mut() {
             v.name.zeroize();
             v.description.zeroize();
         }
-        for (_, it) in self.items.iter_mut() {
+        for it in self.items.values_mut() {
             it.title.zeroize();
             zeroize_json_value(&mut it.overview);
             zeroize_json_value(&mut it.details);
@@ -56,7 +73,7 @@ pub fn zeroize_json_value(v: &mut Value) {
             }
         }
         Value::Object(map) => {
-            for (_, val) in map.iter_mut() {
+            for val in map.values_mut() {
                 zeroize_json_value(val);
             }
         }
@@ -108,6 +125,17 @@ impl VaultBroker {
         snapshot: &EncryptedSnapshot,
         source_label: impl Into<String>,
     ) -> Result<BrokerStatus> {
+        self.unlock_from_snapshot_with_path(auk, snapshot, source_label, None)
+            .await
+    }
+
+    pub async fn unlock_from_snapshot_with_path(
+        &self,
+        auk: &AccountUnlockKey,
+        snapshot: &EncryptedSnapshot,
+        source_label: impl Into<String>,
+        snapshot_path: Option<PathBuf>,
+    ) -> Result<BrokerStatus> {
         let mut keyring = Keyring::unlock_keysets(auk, &snapshot.keysets)?;
         let mut vaults = HashMap::new();
         for v in &snapshot.vaults {
@@ -144,6 +172,8 @@ impl VaultBroker {
             keyring,
             vaults,
             items,
+            snapshot: Some(snapshot.clone()),
+            snapshot_path,
             expires_at,
         });
         drop(guard);
@@ -298,19 +328,286 @@ impl VaultBroker {
         }
     }
 
+    pub async fn list_items_filtered(
+        &self,
+        vault_filter: Option<&str>,
+        category_filter: Option<&str>,
+        tag_filter: Option<&str>,
+    ) -> Result<Vec<DecryptedItem>> {
+        let items = self.list_items(vault_filter).await?;
+        Ok(items
+            .into_iter()
+            .filter(|it| {
+                let cat_ok = match category_filter {
+                    Some(cf) if !cf.trim().is_empty() => {
+                        crate::policy::category_matches(cf, &it.category_uuid)
+                    }
+                    _ => true,
+                };
+                let tag_ok = match tag_filter {
+                    Some(tf) if !tf.trim().is_empty() => item_tags(it)
+                        .iter()
+                        .any(|t| crate::policy::glob_match_ci(tf, t)),
+                    _ => true,
+                };
+                cat_ok && tag_ok
+            })
+            .collect())
+    }
+
     pub async fn search_items(
         &self,
         query: &str,
         vault_filter: Option<&str>,
     ) -> Result<Vec<DecryptedItem>> {
+        self.search_items_filtered(query, vault_filter, None, None)
+            .await
+    }
+
+    pub async fn search_items_filtered(
+        &self,
+        query: &str,
+        vault_filter: Option<&str>,
+        category_filter: Option<&str>,
+        tag_filter: Option<&str>,
+    ) -> Result<Vec<DecryptedItem>> {
         let q = query.to_lowercase();
-        let items = self.list_items(vault_filter).await?;
+        let items = self
+            .list_items_filtered(vault_filter, category_filter, tag_filter)
+            .await?;
         Ok(items
             .into_iter()
             .filter(|it| {
                 it.title.to_lowercase().contains(&q) || json_contains_text(&it.overview, &q)
             })
             .collect())
+    }
+
+    /// Create a new encrypted item in an allowed vault, re-encrypting under the vault's AES-256-GCM key
+    /// and persisting the snapshot if unlocked from a snapshot file.
+    pub async fn create_item(
+        &self,
+        vault_name_or_uuid: &str,
+        title: &str,
+        category_uuid: &str,
+        fields: Vec<NewFieldSpec>,
+        notes: Option<String>,
+        tags: Vec<String>,
+    ) -> Result<DecryptedItem> {
+        self.evict_if_expired().await;
+        let mut guard = self.inner.write().await;
+        let st = guard.as_mut().ok_or(OpError::Locked)?;
+
+        let vault = st
+            .vaults
+            .values()
+            .find(|v| {
+                v.uuid == vault_name_or_uuid || v.name.eq_ignore_ascii_case(vault_name_or_uuid)
+            })
+            .cloned()
+            .ok_or_else(|| {
+                OpError::NotFound(format!(
+                    "vault '{vault_name_or_uuid}' not found or not allowed"
+                ))
+            })?;
+
+        let item_uuid = Uuid::new_v4().to_string();
+        let overview = json!({
+            "title": title,
+            "tags": tags,
+        });
+        let fields_json: Vec<Value> = fields
+            .into_iter()
+            .map(|f| {
+                json!({
+                    "id": f.id,
+                    "label": f.label,
+                    "type": if f.concealed { "CONCEALED" } else { "STRING" },
+                    "value": f.value,
+                })
+            })
+            .collect();
+        let mut details = json!({
+            "fields": fields_json,
+        });
+        if let Some(n) = notes {
+            details["notesPlain"] = Value::String(n);
+        }
+
+        let enc_overview =
+            st.keyring
+                .encrypt_sym(&vault.uuid, "b5+jwk+json", &serde_json::to_vec(&overview)?)?;
+        let enc_details =
+            st.keyring
+                .encrypt_sym(&vault.uuid, "b5+jwk+json", &serde_json::to_vec(&details)?)?;
+
+        let enc_item = EncryptedItem {
+            uuid: item_uuid.clone(),
+            vault_uuid: vault.uuid.clone(),
+            category_uuid: category_uuid.to_string(),
+            enc_overview,
+            enc_details,
+        };
+        let decrypted = DecryptedItem {
+            uuid: item_uuid.clone(),
+            vault_uuid: vault.uuid.clone(),
+            category_uuid: category_uuid.to_string(),
+            title: title.to_string(),
+            overview,
+            details,
+        };
+
+        st.items.insert(item_uuid, decrypted.clone());
+        if let Some(ref mut snap) = st.snapshot {
+            snap.items.push(enc_item);
+            if let Some(ref path) = st.snapshot_path {
+                snap.save(path)?;
+            }
+        }
+        Ok(decrypted)
+    }
+
+    /// Rotate (or update) a field on an existing item, appending the prior value to `passwordHistory`,
+    /// re-encrypting `enc_details` with the vault's AES-256-GCM key, and persisting the snapshot if backed by a file.
+    pub async fn rotate_field(
+        &self,
+        id_or_title: &str,
+        vault_filter: Option<&str>,
+        field_name: &str,
+        new_value: Option<String>,
+        gen_len: usize,
+    ) -> Result<(DecryptedItem, String)> {
+        let target = self.get_item(id_or_title, vault_filter).await?;
+        let rotated_secret = match new_value {
+            Some(v) if !v.is_empty() => v,
+            _ => generate_random_secret(gen_len.clamp(16, 128)),
+        };
+
+        self.evict_if_expired().await;
+        let mut guard = self.inner.write().await;
+        let st = guard.as_mut().ok_or(OpError::Locked)?;
+        let item = st
+            .items
+            .get_mut(&target.uuid)
+            .ok_or_else(|| OpError::NotFound(format!("item '{}' not found", target.uuid)))?;
+
+        let mut old_value: Option<String> = None;
+        let mut updated = false;
+
+        if let Some(fields) = item
+            .details
+            .get_mut("fields")
+            .and_then(|f| f.as_array_mut())
+        {
+            for f in fields.iter_mut() {
+                let matched = ["id", "label", "name", "designation"].iter().any(|k| {
+                    f.get(*k)
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|s| s.eq_ignore_ascii_case(field_name))
+                });
+                if matched {
+                    old_value = f
+                        .get("value")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string());
+                    if let Some(obj) = f.as_object_mut() {
+                        obj.insert("value".into(), Value::String(rotated_secret.clone()));
+                    }
+                    updated = true;
+                    break;
+                }
+            }
+        }
+
+        if !updated
+            && let Some(sections) = item
+                .details
+                .get_mut("sections")
+                .and_then(|s| s.as_array_mut())
+        {
+            'outer: for sec in sections.iter_mut() {
+                if let Some(fields) = sec.get_mut("fields").and_then(|f| f.as_array_mut()) {
+                    for f in fields.iter_mut() {
+                        let matched = ["id", "label", "name", "designation"].iter().any(|k| {
+                            f.get(*k)
+                                .and_then(|v| v.as_str())
+                                .is_some_and(|s| s.eq_ignore_ascii_case(field_name))
+                        });
+                        if matched {
+                            old_value = f
+                                .get("value")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_string());
+                            if let Some(obj) = f.as_object_mut() {
+                                obj.insert("value".into(), Value::String(rotated_secret.clone()));
+                            }
+                            updated = true;
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+        }
+
+        if !updated {
+            if item.details.get("fields").is_none() {
+                item.details["fields"] = json!([]);
+            }
+            if let Some(arr) = item
+                .details
+                .get_mut("fields")
+                .and_then(|f| f.as_array_mut())
+            {
+                arr.push(json!({
+                    "id": field_name,
+                    "label": field_name,
+                    "type": "CONCEALED",
+                    "value": rotated_secret,
+                }));
+            }
+        }
+
+        if let Some(prev) = old_value
+            && !prev.is_empty()
+        {
+            if item.details.get("passwordHistory").is_none() {
+                item.details["passwordHistory"] = json!([]);
+            }
+            if let Some(hist) = item
+                .details
+                .get_mut("passwordHistory")
+                .and_then(|h| h.as_array_mut())
+            {
+                hist.push(json!({
+                    "time": Utc::now().timestamp(),
+                    "value": prev,
+                }));
+            }
+        }
+
+        let updated_item = item.clone();
+        let enc_overview = st.keyring.encrypt_sym(
+            &updated_item.vault_uuid,
+            "b5+jwk+json",
+            &serde_json::to_vec(&updated_item.overview)?,
+        )?;
+        let enc_details = st.keyring.encrypt_sym(
+            &updated_item.vault_uuid,
+            "b5+jwk+json",
+            &serde_json::to_vec(&updated_item.details)?,
+        )?;
+
+        if let Some(ref mut snap) = st.snapshot {
+            if let Some(enc) = snap.items.iter_mut().find(|i| i.uuid == updated_item.uuid) {
+                enc.enc_overview = enc_overview;
+                enc.enc_details = enc_details;
+            }
+            if let Some(ref path) = st.snapshot_path {
+                snap.save(path)?;
+            }
+        }
+
+        Ok((updated_item, rotated_secret))
     }
 
     fn is_vault_allowed(&self, v: &DecryptedVault) -> bool {
@@ -335,6 +632,19 @@ impl VaultBroker {
     }
 }
 
+/// Extract tags array from a decrypted item's `overview.tags`.
+pub fn item_tags(item: &DecryptedItem) -> Vec<String> {
+    item.overview
+        .get("tags")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Match query against string leaf values only (ignoring JSON keys and syntax).
 fn json_contains_text(v: &Value, query_lower: &str) -> bool {
     match v {
@@ -343,4 +653,13 @@ fn json_contains_text(v: &Value, query_lower: &str) -> bool {
         Value::Object(map) => map.values().any(|val| json_contains_text(val, query_lower)),
         _ => false,
     }
+}
+
+fn generate_random_secret(len: usize) -> String {
+    const CHARSET: &[u8] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!@#$%^&*()-_=+";
+    let mut rng = rand::thread_rng();
+    (0..len)
+        .map(|_| CHARSET[rng.gen_range(0..CHARSET.len())] as char)
+        .collect()
 }

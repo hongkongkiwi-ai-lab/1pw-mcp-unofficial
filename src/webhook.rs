@@ -77,6 +77,10 @@ pub struct WebhookEvent {
     pub approve_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deny_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk_score: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk_level: Option<String>,
 }
 
 impl WebhookConfig {
@@ -151,6 +155,9 @@ fn format_summary(ev: &WebhookEvent) -> String {
     if let Some(ref dec) = ev.decision {
         msg.push_str(&format!(" | decision={dec}"));
     }
+    if let (Some(level), Some(score)) = (&ev.risk_level, ev.risk_score) {
+        msg.push_str(&format!(" | risk={level}({score})"));
+    }
     if ev.event == "approval_requested" {
         msg.push_str(&format!(
             "\nApprove: 1pw-mcp approve {}  |  Deny: 1pw-mcp deny {}",
@@ -163,11 +170,46 @@ fn format_summary(ev: &WebhookEvent) -> String {
     msg
 }
 
+/// Reject non-HTTP(S) schemes and cloud metadata SSRF targets on outgoing webhooks.
+pub fn is_safe_webhook_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    if !(lower.starts_with("https://") || lower.starts_with("http://")) {
+        return false;
+    }
+    let host_port = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))
+        .unwrap_or("")
+        .split('/')
+        .next()
+        .unwrap_or("");
+    let host = if host_port.starts_with('[') {
+        host_port
+            .split(']')
+            .next()
+            .unwrap_or("")
+            .trim_start_matches('[')
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    !matches!(
+        host,
+        "" | "169.254.169.254"
+            | "169.254.170.2"
+            | "metadata.google.internal"
+            | "metadata"
+            | "fd00:ec2::254"
+    )
+}
+
 async fn send_single(
     client: &reqwest::Client,
     cfg: &WebhookConfig,
     ev: &WebhookEvent,
 ) -> std::result::Result<(), String> {
+    if !is_safe_webhook_url(&cfg.url) {
+        return Err(format!("blocked unsafe webhook URL '{}'", cfg.url));
+    }
     let req = match cfg.kind {
         WebhookKind::Generic => {
             let body = serde_json::to_vec(ev).map_err(|e| e.to_string())?;

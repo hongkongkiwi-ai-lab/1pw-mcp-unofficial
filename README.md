@@ -28,8 +28,11 @@ Built to eliminate repetitive desktop Touch ID prompts across multi-agent / subs
 | **Vault Allowlist** | `--allow-vaults` / `OP1_ALLOW_VAULTS` restricts decryption strictly to approved vaults |
 | **Default Redaction** | Concealed fields (`CONCEALED`, `P`, `PASSWORD`), nested `sections[].fields[]`, and `passwordHistory[]` are redacted unless `reveal=true` |
 | **Blind Secret Injection** | `1pw-mcp run -- <cmd>` resolves `op://<vault>/<item>/<field>` env vars into the child process and locks the broker before exec |
-| **Tiered Policy & Leases** | `policy.toml` rules (`auto` / `session` / `always` / `deny`) scoped by vault, item, field, and access mode; approve once per session TTL across all subshells & agents |
-| **Approvals & Unattended Mode** | macOS native dialog (`native`), TTY (`prompt`), remote webhook queue (`webhook`), or headless `non-interactive` with HMAC-SHA256 signed `OP1_LEASE` capability tokens |
+| **Tiered Policy & Leases** | `policy.toml` rules (`auto` / `session` / `always` / `deny`) scoped by vault, item, field, canonical `op://vault/item/field` paths, category (`login`, `secure_note`, `ssh_key`, `api_credential`, ...), and tags; approve once per session TTL across all subshells & agents |
+| **Risk Analysis & Guardrails** | Every request is risk-scored (0–100) by a deterministic engine + optional fast OpenAI-compatible AI model (metadata-only, never secrets), bounded by monotonic `GuardrailProfile` (`read_only`, `strict`, `guarded`, `auto`, `full`) that can only escalate or deny |
+| **Rich Item Exposure** | Live RFC 6238 TOTP generation (`op_get_otp` / `otp` — never exposes the seed), Secure Notes (`op_get_note` / `note`), SSH key metadata + policy-gated private key (`op_get_ssh_key` / `ssh`), and encrypted item create/rotate (`op_create_item`, `op_rotate_field`) |
+| **Approvals & Unattended Mode** | macOS Touch ID (`touchid`), native dialog (`native`), TTY (`prompt`), remote webhook queue (`webhook`) with two-step CSRF-safe HMAC callbacks, or headless `non-interactive` with HMAC-SHA256 signed `OP1_LEASE` capability tokens |
+| **Daemon Client, Service & Tray** | `--daemon` (`OP1_DAEMON`) client mode over HTTP or `0600` Unix Domain Socket (`--socket`), `1pw-mcp service install` (macOS LaunchAgent / Linux `systemd --user`), and native macOS menu bar companion (`1pw-mcp tray` via `URLSession` + POSIX `AF_UNIX`) |
 | **Outgoing Webhooks & Web UI** | Slack, Telegram, ntfy, and HMAC-signed generic webhooks (`X-OP1-Signature`) + built-in Control Plane UI at `/ui` (approvals, leases, audit log, Kill Switch) |
 | **Tamper-Evident Audit Log** | Append-only `SHA-256` hash-chained JSONL (`OP1_AUDIT_LOG`, `1pw-mcp audit verify`) that never logs secret values |
 | **Network Guardrails** | `serve` binds `127.0.0.1:8787` by default, refuses non-loopback bind without `--token`, and checks Bearer tokens using constant-time `SHA-256` comparison |
@@ -212,10 +215,15 @@ export OP1_LEASE="$(1pw-mcp lease mint --vault Dev-Agents --mode blind_inject --
 | --- | --- | --- |
 | `op_status` | Yes | Check lock status, source, vault/item counts, and session TTL |
 | `op_list_vaults` | Yes | List accessible decrypted vaults |
-| `op_list_items` | Yes | List item summaries without concealed secrets |
-| `op_search_items` | Yes | Case-insensitive search across item titles and overview values |
-| `op_get_item` | Yes | Get item by UUID or title (`reveal=false` by default) |
+| `op_list_items` | Yes | List item summaries without concealed secrets (supports `vault`, `category`, `tag` filters) |
+| `op_search_items` | Yes | Case-insensitive search across item titles and overview values (supports `vault`, `category`, `tag` filters) |
+| `op_get_item` | Yes | Get item by UUID or title (`reveal=false` redacts concealed fields, OTP seeds, `notesPlain`, and `passwordHistory`) |
 | `op_read_field` | Yes | Read a specific field by id, label, name, or designation (including sections) |
+| `op_get_otp` | Yes | Generate a live RFC 6238 TOTP code without ever revealing the underlying TOTP secret seed |
+| `op_get_note` | Yes | Read plaintext notes (`notesPlain`) of a Secure Note or item |
+| `op_get_ssh_key` | Yes | Read SSH key metadata (`public_key`, `fingerprint`, `key_type`); private key requires `include_private=true` + `RawReveal` policy |
+| `op_create_item` | No | Create a new encrypted item in an allowed vault (`write` policy mode, atomic `0600` persistence) |
+| `op_rotate_field` | No | Rotate a secret field (saving prior value to `passwordHistory`, `write` policy mode) |
 | `op_list_leases` | Yes | List active scoped session leases in the broker |
 | `op_revoke_leases` | No | Revoke a specific session lease or all active leases |
 | `op_audit_tail` | Yes | Tail recent hash-chained audit entries (metadata only, zero secrets) |

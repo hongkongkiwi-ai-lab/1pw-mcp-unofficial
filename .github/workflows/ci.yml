@@ -68,7 +68,9 @@ jobs:
           git checkout FETCH_HEAD
           git remote set-url origin "https://github.com/${GITHUB_REPOSITORY}.git"
       - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@cargo-audit
       - run: cargo generate-lockfile
-      - uses: rustsec/audit-check@v2
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+      # RUSTSEC-2023-0071 (rsa Marvin timing sidechannel): RSA-OAEP is only used locally
+      # to unwrap trusted local 1Password vault keys (never exposed as a network oracle),
+      # and awaits stable rsa 0.10.
+      - run: cargo audit --ignore RUSTSEC-2023-0071

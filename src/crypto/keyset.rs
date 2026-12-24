@@ -1,7 +1,7 @@
 use crate::crypto::auk::AccountUnlockKey;
 use crate::crypto::jwe::{
     AsymEncryptedData, PasswordEncryptedKey, RsaPrivateJwk, SymEncryptedData, SymmetricJwk,
-    b64_decode, decrypt_aes256_gcm, decrypt_rsa_oaep,
+    b64_decode, decrypt_aes256_gcm, decrypt_rsa_oaep, encrypt_aes256_gcm,
 };
 use crate::error::{OpError, Result};
 use rsa::RsaPrivateKey;
@@ -50,7 +50,7 @@ pub struct Keyring {
 
 impl Drop for Keyring {
     fn drop(&mut self) {
-        for (_, v) in self.sym_keys.iter_mut() {
+        for v in self.sym_keys.values_mut() {
             v.zeroize();
         }
     }
@@ -87,6 +87,14 @@ impl Keyring {
             .get(&env.kid)
             .ok_or_else(|| OpError::Keyset(format!("symmetric key not found: {}", env.kid)))?;
         decrypt_aes256_gcm(key, &env.iv, &env.data)
+    }
+
+    pub fn encrypt_sym(&self, kid: &str, cty: &str, plaintext: &[u8]) -> Result<SymEncryptedData> {
+        let key = self
+            .sym_keys
+            .get(kid)
+            .ok_or_else(|| OpError::Keyset(format!("symmetric key not found: {kid}")))?;
+        encrypt_aes256_gcm(key, kid, cty, plaintext)
     }
 
     pub fn decrypt_asym(&self, env: &AsymEncryptedData) -> Result<Vec<u8>> {

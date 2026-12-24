@@ -2,12 +2,15 @@ use crate::audit::{AuditDecision, AuditEntry, AuditLogger};
 use crate::auth::ApiTokenConfig;
 use crate::crypto::jwe::{b64_decode, b64url_encode};
 use crate::error::{OpError, Result};
+use crate::risk::{
+    RiskAssessment, RiskConfig, RiskContext, RiskLevel, apply_guardrails, assess_risk,
+};
 use crate::webhook::{WebhookConfig, WebhookEvent, dispatch_webhooks};
 use chrono::Utc;
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -29,6 +32,8 @@ pub enum AccessMode {
     ReadField,
     /// Full unredacted item dump (`reveal=true`).
     RawReveal,
+    /// Creating new items or rotating secret fields (re-encrypts snapshot).
+    Write,
     /// Administrative actions (`op_lock`, lease revocation, audit viewing).
     Admin,
 }
@@ -40,6 +45,7 @@ impl AccessMode {
             Self::BlindInject => "blind_inject",
             Self::ReadField => "read_field",
             Self::RawReveal => "raw_reveal",
+            Self::Write => "write",
             Self::Admin => "admin",
         }
     }
@@ -50,9 +56,10 @@ impl AccessMode {
             "blind_inject" | "blind" => Ok(Self::BlindInject),
             "read_field" | "read" => Ok(Self::ReadField),
             "raw_reveal" | "reveal" => Ok(Self::RawReveal),
+            "write" | "create" | "rotate" => Ok(Self::Write),
             "admin" => Ok(Self::Admin),
             other => Err(OpError::Protocol(format!(
-                "invalid access mode '{other}' (expected: metadata, blind_inject, read_field, raw_reveal, admin)"
+                "invalid access mode '{other}' (expected: metadata, blind_inject, read_field, raw_reveal, write, admin)"
             ))),
         }
     }
@@ -111,11 +118,23 @@ pub struct PolicyRule {
     pub items: Vec<String>,
     #[serde(default = "default_wildcard")]
     pub fields: Vec<String>,
+    /// Canonical `op://<vault>/<item>/<field>` (or `op://<vault>/<item>`) glob patterns.
+    #[serde(default = "default_wildcard")]
+    pub paths: Vec<String>,
+    /// 1Password category UUIDs (`001`, `003`, `102`, `114`, ...) or names (`login`, `secure_note`, `ssh_key`, `api_credential`, ...).
+    #[serde(default = "default_wildcard")]
+    pub categories: Vec<String>,
+    /// Item tag globs (case-insensitive).
+    #[serde(default = "default_wildcard")]
+    pub tags: Vec<String>,
     #[serde(default)]
     pub modes: Vec<AccessMode>,
     pub action: PolicyAction,
     #[serde(default)]
     pub lease_ttl_secs: Option<u64>,
+    /// Optional risk ceiling: if the request's assessed risk exceeds `max_risk`, `auto` escalates to `session` (or `always` for Critical).
+    #[serde(default)]
+    pub max_risk: Option<RiskLevel>,
 }
 
 fn default_rule_name() -> String {
@@ -138,6 +157,9 @@ pub struct PolicyConfig {
     /// Optional public/local base URL (e.g. `http://127.0.0.1:8787`) used in webhook links.
     #[serde(default)]
     pub public_base_url: Option<String>,
+    /// Risk analysis & guardrail profile (`read_only`, `strict`, `guarded`, `auto`, `full`) + optional fast AI risk model.
+    #[serde(default)]
+    pub risk: RiskConfig,
     #[serde(default)]
     pub webhooks: Vec<WebhookConfig>,
     #[serde(default)]
@@ -161,7 +183,7 @@ fn default_approval_timeout_secs() -> u64 {
 
 impl Default for PolicyConfig {
     /// Backward-compatible default when no `policy.toml` is provided:
-    /// allows operations within already-allowed vaults while still audit-logging every action.
+    /// allows operations within already-allowed vaults while still audit-logging and risk-scoring every action.
     fn default() -> Self {
         Self {
             default_action: PolicyAction::Auto,
@@ -169,6 +191,7 @@ impl Default for PolicyConfig {
             approval_mode: ApprovalMode::NonInteractive,
             approval_timeout_secs: 60,
             public_base_url: None,
+            risk: RiskConfig::default(),
             webhooks: Vec::new(),
             api_tokens: Vec::new(),
             rules: Vec::new(),
@@ -188,10 +211,22 @@ impl PolicyConfig {
 # Fail closed by default: anything not matched by a rule is denied.
 default_action = "deny"
 default_lease_ttl_secs = 3600
-# Approval modes: "non_interactive" | "prompt" | "native" | "webhook"
+# Approval modes: "non_interactive" | "prompt" | "native" | "touchid" | "webhook"
 approval_mode = "webhook"
 approval_timeout_secs = 60
 public_base_url = "http://127.0.0.1:8787"
+
+# Risk analysis & guardrail profile
+# Profiles: "read_only" | "strict" | "guarded" | "auto" | "full"
+[risk]
+enabled = true
+profile = "guarded"
+deny_critical = true
+# Optional fast AI risk scorer (receives ONLY non-secret metadata, never raw secrets)
+# model_url = "https://api.openai.com/v1/chat/completions"
+# model = "gpt-4o-mini"
+# timeout_ms = 1500
+# fail_closed = false
 
 # Metadata & admin operations (no raw secrets exposed)
 [[rules]]
@@ -206,6 +241,22 @@ name = "dev-blind-inject"
 vaults = ["Dev-Agents"]
 modes = ["blind_inject"]
 action = "auto"
+max_risk = "medium"
+
+# Exact path rule: allow live TOTP codes & SSH public keys in Dev-Agents without prompting
+[[rules]]
+name = "dev-otp-and-ssh-pub"
+paths = ["op://Dev-Agents/*/otp", "op://Dev-Agents/*/public_key"]
+modes = ["read_field"]
+action = "auto"
+
+# Category & tag rule: SSH private keys always require explicit approval
+[[rules]]
+name = "ssh-private-key-always"
+categories = ["ssh_key"]
+fields = ["private_key", "private key"]
+modes = ["read_field", "raw_reveal"]
+action = "always"
 
 # Dev-Agents vault: raw field reads ask once per 2h session
 [[rules]]
@@ -393,6 +444,9 @@ pub struct PendingApprovalSummary {
     pub mode: AccessMode,
     pub created_at: String,
     pub suggested_ttl_secs: u64,
+    pub risk_score: u8,
+    pub risk_level: String,
+    pub risk_reasons: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -417,6 +471,20 @@ pub struct AuthzRequest {
     pub field: Option<String>,
     pub mode: AccessMode,
     pub capability_token: Option<String>,
+    pub category: Option<String>,
+    pub tags: Vec<String>,
+}
+
+impl AuthzRequest {
+    /// Canonical `op://<vault>/<item>/<field>` (or `op://<vault>/<item>`) path for policy path matching.
+    pub fn canonical_path(&self) -> String {
+        let v = self.vault.as_deref().unwrap_or("*");
+        let i = self.item.as_deref().unwrap_or("*");
+        match self.field.as_deref() {
+            Some(f) if !f.is_empty() => format!("op://{v}/{i}/{f}"),
+            _ => format!("op://{v}/{i}"),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -424,6 +492,7 @@ pub struct AuthzGrant {
     pub req_id: String,
     pub decision: AuditDecision,
     pub lease_id: Option<String>,
+    pub risk: RiskAssessment,
 }
 
 #[derive(Clone)]
@@ -431,6 +500,7 @@ pub struct PolicyEngine {
     config: Arc<PolicyConfig>,
     audit: AuditLogger,
     leases: Arc<RwLock<HashMap<String, Lease>>>,
+    revoked_jtis: Arc<RwLock<HashSet<String>>>,
     pending: Arc<RwLock<HashMap<String, PendingEntry>>>,
     lease_secret: Option<Arc<Zeroizing<String>>>,
 }
@@ -441,6 +511,7 @@ impl PolicyEngine {
             config: Arc::new(config),
             audit,
             leases: Arc::new(RwLock::new(HashMap::new())),
+            revoked_jtis: Arc::new(RwLock::new(HashSet::new())),
             pending: Arc::new(RwLock::new(HashMap::new())),
             lease_secret: lease_secret.map(|s| Arc::new(Zeroizing::new(s))),
         }
@@ -458,25 +529,72 @@ impl PolicyEngine {
         &self.config
     }
 
-    /// Evaluate policy rules, active session leases, capability tokens, and interactive/webhook approval.
+    /// Evaluate risk, guardrail profile, policy rules, active session leases, capability tokens, and interactive/webhook approval.
     pub async fn authorize(&self, req: AuthzRequest) -> Result<AuthzGrant> {
         let req_id = format!("req_{}", uuid::Uuid::new_v4().simple());
-        let (rule_name, action, rule_ttl) = self.match_rule(&req);
+
+        // 1. Run deterministic + optional fast-model AI risk analysis (metadata-only, never raw secrets)
+        let risk_ctx = RiskContext {
+            caller: &req.caller,
+            action: &req.action,
+            mode: req.mode,
+            vault: req.vault.as_deref(),
+            item: req.item.as_deref(),
+            field: req.field.as_deref(),
+            category: req.category.as_deref(),
+            tags: &req.tags,
+        };
+        let risk = assess_risk(&self.config.risk, &risk_ctx).await;
+
+        // 2. Match top-to-bottom policy rules (vault, item, field, path, category, tag, mode)
+        let (rule_name, mut action, rule_ttl, max_risk) = self.match_rule(&req);
+        let mut escalation_reason: Option<String> = None;
+
+        // 3. Enforce per-rule max_risk ceiling
+        if let Some(ceiling) = max_risk
+            && risk.level > ceiling
+            && action == PolicyAction::Auto
+        {
+            action = if risk.level >= RiskLevel::Critical {
+                PolicyAction::Always
+            } else {
+                PolicyAction::Session
+            };
+            escalation_reason = Some(format!(
+                "risk {} ({}) exceeded rule '{}' max_risk {}",
+                risk.level.as_str(),
+                risk.score,
+                rule_name,
+                ceiling.as_str()
+            ));
+        }
+
+        // 4. Enforce global guardrail profile (read_only / strict / guarded / auto / full)
+        let (guarded_action, guardrail_reason) =
+            apply_guardrails(&self.config.risk, req.mode, action, &risk);
+        action = guarded_action;
+        if let Some(gr) = guardrail_reason {
+            escalation_reason = Some(gr);
+        }
 
         match action {
             PolicyAction::Deny => {
+                let reason = escalation_reason.unwrap_or_else(|| "denied by policy rule".into());
                 self.record_and_notify(
                     &req_id,
                     &req,
                     &rule_name,
                     AuditDecision::Denied,
                     None,
-                    Some("denied by policy rule".into()),
+                    Some(reason.clone()),
+                    &risk,
                 );
                 return Err(OpError::Unauthorized(format!(
-                    "access denied by policy rule '{rule_name}' (mode={}, vault={})",
+                    "access denied ({reason}; rule='{rule_name}', mode={}, vault={}, risk={}({}))",
                     req.mode.as_str(),
-                    req.vault.as_deref().unwrap_or("*")
+                    req.vault.as_deref().unwrap_or("*"),
+                    risk.level.as_str(),
+                    risk.score
                 )));
             }
             PolicyAction::Auto => {
@@ -486,12 +604,14 @@ impl PolicyEngine {
                     &rule_name,
                     AuditDecision::AllowAuto,
                     None,
-                    None,
+                    escalation_reason,
+                    &risk,
                 );
                 return Ok(AuthzGrant {
                     req_id,
                     decision: AuditDecision::AllowAuto,
                     lease_id: None,
+                    risk,
                 });
             }
             PolicyAction::Session => {
@@ -503,17 +623,19 @@ impl PolicyEngine {
                         &rule_name,
                         AuditDecision::LeaseHit,
                         Some(lease_id.clone()),
-                        None,
+                        escalation_reason,
+                        &risk,
                     );
                     return Ok(AuthzGrant {
                         req_id,
                         decision: AuditDecision::LeaseHit,
                         lease_id: Some(lease_id),
+                        risk,
                     });
                 }
                 // 2. Check signed OP1_LEASE capability token (non-interactive unattended runs)
                 if let Some(ref tok) = req.capability_token
-                    && let Some(cap_id) = self.check_capability_token(tok, &req)?
+                    && let Some(cap_id) = self.check_capability_token(tok, &req).await?
                 {
                     self.record_and_notify(
                         &req_id,
@@ -521,12 +643,14 @@ impl PolicyEngine {
                         &rule_name,
                         AuditDecision::CapabilityToken,
                         Some(cap_id.clone()),
-                        None,
+                        escalation_reason,
+                        &risk,
                     );
                     return Ok(AuthzGrant {
                         req_id,
                         decision: AuditDecision::CapabilityToken,
                         lease_id: Some(cap_id),
+                        risk,
                     });
                 }
             }
@@ -537,7 +661,9 @@ impl PolicyEngine {
 
         // Needs explicit approval via configured ApprovalMode
         let ttl = rule_ttl.unwrap_or(self.config.default_lease_ttl_secs);
-        let outcome = self.request_approval(&req_id, &req, action, ttl).await;
+        let outcome = self
+            .request_approval(&req_id, &req, action, ttl, &risk)
+            .await;
 
         match outcome {
             ApprovalOutcome::ApproveOnce => {
@@ -547,12 +673,14 @@ impl PolicyEngine {
                     &rule_name,
                     AuditDecision::ApprovedOnce,
                     None,
-                    None,
+                    escalation_reason,
+                    &risk,
                 );
                 Ok(AuthzGrant {
                     req_id,
                     decision: AuditDecision::ApprovedOnce,
                     lease_id: None,
+                    risk,
                 })
             }
             ApprovalOutcome::ApproveSession { ttl_secs } => {
@@ -573,12 +701,14 @@ impl PolicyEngine {
                     &rule_name,
                     decision.clone(),
                     lease_id.clone(),
-                    None,
+                    escalation_reason,
+                    &risk,
                 );
                 Ok(AuthzGrant {
                     req_id,
                     decision,
                     lease_id,
+                    risk,
                 })
             }
             ApprovalOutcome::Deny => {
@@ -589,10 +719,13 @@ impl PolicyEngine {
                     AuditDecision::Denied,
                     None,
                     Some("approval denied or timed out".into()),
+                    &risk,
                 );
                 Err(OpError::Unauthorized(format!(
-                    "approval required and denied/timed out (req_id={req_id}, mode={:?})",
-                    self.config.approval_mode
+                    "approval required and denied/timed out (req_id={req_id}, mode={:?}, risk={}({}))",
+                    self.config.approval_mode,
+                    risk.level.as_str(),
+                    risk.score
                 )))
             }
         }
@@ -632,6 +765,8 @@ impl PolicyEngine {
                 lease_id: None,
                 approve_url: None,
                 deny_url: None,
+                risk_score: None,
+                risk_level: None,
             },
         );
     }
@@ -645,6 +780,9 @@ impl PolicyEngine {
     }
 
     pub async fn revoke_lease(&self, id: &str) -> bool {
+        if id.starts_with("cap_") {
+            return self.revoked_jtis.write().await.insert(id.to_string());
+        }
         self.leases.write().await.remove(id).is_some()
     }
 
@@ -660,6 +798,14 @@ impl PolicyEngine {
         let mut out: Vec<_> = guard.values().map(|e| e.summary.clone()).collect();
         out.sort_by(|a, b| a.created_at.cmp(&b.created_at));
         out
+    }
+
+    pub async fn get_pending_summary(&self, req_id: &str) -> Option<PendingApprovalSummary> {
+        self.pending
+            .read()
+            .await
+            .get(req_id)
+            .map(|e| e.summary.clone())
     }
 
     pub async fn resolve_pending(&self, req_id: &str, outcome: ApprovalOutcome) -> bool {
@@ -682,7 +828,11 @@ impl PolicyEngine {
         self.audit.tail(limit)
     }
 
-    fn match_rule(&self, req: &AuthzRequest) -> (String, PolicyAction, Option<u64>) {
+    fn match_rule(
+        &self,
+        req: &AuthzRequest,
+    ) -> (String, PolicyAction, Option<u64>, Option<RiskLevel>) {
+        let canonical = req.canonical_path();
         for rule in &self.config.rules {
             if !rule.modes.is_empty() && !rule.modes.contains(&req.mode) {
                 continue;
@@ -708,12 +858,46 @@ impl PolicyEngine {
             if !field_ok {
                 continue;
             }
-            return (rule.name.clone(), rule.action, rule.lease_ttl_secs);
+            let path_ok = rule
+                .paths
+                .iter()
+                .any(|p| p == "*" || glob_match_ci(p, &canonical));
+            if !path_ok {
+                continue;
+            }
+            let cat_ok = if rule.categories.iter().any(|c| c == "*") {
+                true
+            } else {
+                match req.category.as_deref() {
+                    Some(cat) => rule.categories.iter().any(|p| category_matches(p, cat)),
+                    None => false,
+                }
+            };
+            if !cat_ok {
+                continue;
+            }
+            let tags_ok = if rule.tags.iter().any(|t| t == "*") {
+                true
+            } else {
+                req.tags
+                    .iter()
+                    .any(|item_tag| rule.tags.iter().any(|p| glob_match_ci(p, item_tag)))
+            };
+            if !tags_ok {
+                continue;
+            }
+            return (
+                rule.name.clone(),
+                rule.action,
+                rule.lease_ttl_secs,
+                rule.max_risk,
+            );
         }
         (
             "default".into(),
             self.config.default_action,
             Some(self.config.default_lease_ttl_secs),
+            None,
         )
     }
 
@@ -725,11 +909,20 @@ impl PolicyEngine {
             .map(|l| l.id.clone())
     }
 
-    fn check_capability_token(&self, token: &str, req: &AuthzRequest) -> Result<Option<String>> {
+    async fn check_capability_token(
+        &self,
+        token: &str,
+        req: &AuthzRequest,
+    ) -> Result<Option<String>> {
         let Some(ref secret) = self.lease_secret else {
             return Ok(None);
         };
         let claims = verify_capability_token(secret.as_str(), token)?;
+        if self.revoked_jtis.read().await.contains(&claims.jti) {
+            return Err(OpError::Unauthorized(
+                "capability lease token has been revoked".into(),
+            ));
+        }
         if !claims.modes.contains(&req.mode) {
             return Ok(None);
         }
@@ -751,11 +944,13 @@ impl PolicyEngine {
     async fn mint_session_lease(&self, req: &AuthzRequest, ttl_secs: u64) -> String {
         let clamped_ttl = ttl_secs.clamp(1, 86_400);
         let id = format!("lease_{}", uuid::Uuid::new_v4().simple());
+        // Scope session leases tightly to the approved vault and item (avoiding blanket wildcard expansion).
+        let scoped_item = req.item.clone().unwrap_or_else(|| "*".into());
         let lease = Lease {
             id: id.clone(),
             caller: req.caller.clone(),
             vaults: vec![req.vault.clone().unwrap_or_else(|| "*".into())],
-            items: vec!["*".into()],
+            items: vec![scoped_item],
             modes: vec![req.mode],
             created_at: Utc::now().to_rfc3339(),
             expires_at_unix: now_unix().saturating_add(clamped_ttl),
@@ -774,12 +969,18 @@ impl PolicyEngine {
         verify_approval_callback(secret.as_str(), req_id, decision, exp, sig)
     }
 
-    pub fn verify_lease_identity(&self, token: &str) -> Result<CapabilityClaims> {
+    pub async fn verify_lease_identity(&self, token: &str) -> Result<CapabilityClaims> {
         let secret = self
             .lease_secret
             .as_ref()
             .ok_or_else(|| OpError::Unauthorized("lease_secret not configured".into()))?;
-        verify_capability_token(secret.as_str(), token)
+        let claims = verify_capability_token(secret.as_str(), token)?;
+        if self.revoked_jtis.read().await.contains(&claims.jti) {
+            return Err(OpError::Unauthorized(
+                "capability lease token has been revoked".into(),
+            ));
+        }
+        Ok(claims)
     }
 
     async fn request_approval(
@@ -788,6 +989,7 @@ impl PolicyEngine {
         req: &AuthzRequest,
         action: PolicyAction,
         ttl_secs: u64,
+        risk: &RiskAssessment,
     ) -> ApprovalOutcome {
         match self.config.approval_mode {
             ApprovalMode::NonInteractive => ApprovalOutcome::Deny,
@@ -796,7 +998,10 @@ impl PolicyEngine {
             ApprovalMode::TouchId => prompt_macos_touchid(req, action, ttl_secs)
                 .await
                 .unwrap_or(ApprovalOutcome::Deny),
-            ApprovalMode::Webhook => self.request_webhook_approval(req_id, req, ttl_secs).await,
+            ApprovalMode::Webhook => {
+                self.request_webhook_approval(req_id, req, ttl_secs, risk)
+                    .await
+            }
         }
     }
 
@@ -805,6 +1010,7 @@ impl PolicyEngine {
         req_id: &str,
         req: &AuthzRequest,
         ttl_secs: u64,
+        risk: &RiskAssessment,
     ) -> ApprovalOutcome {
         const MAX_PENDING_APPROVALS: usize = 64;
         let (tx, rx) = oneshot::channel();
@@ -818,6 +1024,9 @@ impl PolicyEngine {
             mode: req.mode,
             created_at: Utc::now().to_rfc3339(),
             suggested_ttl_secs: ttl_secs,
+            risk_score: risk.score,
+            risk_level: risk.level.as_str().into(),
+            risk_reasons: risk.reasons.clone(),
         };
         {
             let mut guard = self.pending.write().await;
@@ -870,6 +1079,8 @@ impl PolicyEngine {
                 lease_id: None,
                 approve_url,
                 deny_url,
+                risk_score: Some(risk.score),
+                risk_level: Some(risk.level.as_str().into()),
             },
         );
 
@@ -884,6 +1095,7 @@ impl PolicyEngine {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn record_and_notify(
         &self,
         req_id: &str,
@@ -892,8 +1104,9 @@ impl PolicyEngine {
         decision: AuditDecision,
         lease_id: Option<String>,
         reason: Option<String>,
+        risk: &RiskAssessment,
     ) {
-        let entry = self.audit.record(
+        let entry = self.audit.record_with_risk(
             req_id,
             &req.caller,
             &req.action,
@@ -905,6 +1118,9 @@ impl PolicyEngine {
             decision.clone(),
             lease_id.clone(),
             reason,
+            Some(risk.score),
+            Some(risk.level.as_str().into()),
+            Some(risk.engine.clone()),
         );
         let event_name = match decision {
             AuditDecision::Denied => Some("denied"),
@@ -929,6 +1145,8 @@ impl PolicyEngine {
                     lease_id,
                     approve_url: None,
                     deny_url: None,
+                    risk_score: Some(risk.score),
+                    risk_level: Some(risk.level.as_str().into()),
                 },
             );
         }
@@ -984,10 +1202,18 @@ async fn prompt_tty(req: &AuthzRequest, action: PolicyAction, ttl_secs: u64) -> 
     .unwrap_or(ApprovalOutcome::Deny)
 }
 
-/// Sign a one-tap webhook approve/deny callback URL using HMAC-SHA256.
+/// Sign a one-tap webhook approve/deny callback URL using length-prefixed HMAC-SHA256.
 pub fn sign_approval_callback(secret: &str, req_id: &str, decision: &str, exp: u64) -> String {
     let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC accepts any key size");
-    mac.update(format!("cb1:{req_id}:{decision}:{exp}").as_bytes());
+    let canonical = format!(
+        "cb2:{}:{}:{}:{}:{}",
+        req_id.len(),
+        req_id,
+        decision.len(),
+        decision,
+        exp
+    );
+    mac.update(canonical.as_bytes());
     b64url_encode(&mac.finalize().into_bytes())
 }
 
@@ -999,6 +1225,15 @@ pub fn verify_approval_callback(
     exp: u64,
     sig: &str,
 ) -> Result<()> {
+    let valid_token = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 128
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    };
+    if !valid_token(req_id) || !valid_token(decision) {
+        return Err(OpError::Unauthorized("invalid callback parameters".into()));
+    }
     if now_unix() > exp {
         return Err(OpError::Unauthorized(
             "approval callback link expired".into(),
@@ -1046,9 +1281,10 @@ ctx.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) { succes
 _ = sema.wait(timeout: .now() + 60)
 exit(ok ? 0 : 1)
 "#;
-        let out = tokio::process::Command::new("swift")
+        let out = tokio::process::Command::new("/usr/bin/swift")
             .arg("-e")
             .arg(swift_code)
+            .env_clear()
             .env("OP1_TOUCHID_REASON", &reason)
             .output()
             .await
@@ -1101,9 +1337,10 @@ async fn prompt_native_dialog(
                 "button returned of (display dialog \"{msg}\" with title \"1pw-mcp Approval\" buttons {{\"Deny\", \"Approve Once\"}} default button \"Deny\" with icon caution)"
             )
         };
-        let out = tokio::process::Command::new("osascript")
+        let out = tokio::process::Command::new("/usr/bin/osascript")
             .arg("-e")
             .arg(&script)
+            .env_clear()
             .output()
             .await;
         match out {
@@ -1136,6 +1373,31 @@ fn sanitize_applescript(s: &str) -> String {
             other => other,
         })
         .collect()
+}
+
+/// Map friendly 1Password category aliases to canonical category UUIDs, or fall back to glob matching.
+pub fn category_matches(pattern: &str, item_category: &str) -> bool {
+    let p_norm = pattern.trim().to_ascii_lowercase();
+    let c_norm = item_category.trim().to_ascii_lowercase();
+    if p_norm == "*" || glob_match_ci(&p_norm, &c_norm) {
+        return true;
+    }
+    let canonical = match p_norm.as_str() {
+        "login" => Some("001"),
+        "credit_card" | "credit-card" | "card" => Some("002"),
+        "secure_note" | "secure-note" | "note" | "notes" => Some("003"),
+        "identity" => Some("004"),
+        "password" => Some("005"),
+        "document" => Some("006"),
+        "software_license" | "license" => Some("100"),
+        "bank_account" | "bank" => Some("101"),
+        "api_credential" | "api-credential" | "api_key" | "api" => Some("102"),
+        "database" | "db" => Some("103"),
+        "server" => Some("110"),
+        "ssh_key" | "ssh-key" | "ssh" => Some("114"),
+        _ => None,
+    };
+    canonical.is_some_and(|uuid| c_norm == uuid)
 }
 
 /// Case-insensitive wildcard matcher supporting `*` and `?`.
@@ -1230,10 +1492,29 @@ mod tests {
                 field: Some("credential".into()),
                 mode: AccessMode::BlindInject,
                 capability_token: None,
+                category: Some("102".into()),
+                tags: vec!["dev".into()],
             })
             .await
             .unwrap();
         assert_eq!(grant.decision, AuditDecision::AllowAuto);
+
+        // Exact path rule: op://Dev-Agents/*/public_key is auto-allowed for read_field
+        let pub_grant = engine
+            .authorize(AuthzRequest {
+                caller: "agent".into(),
+                action: "read_field".into(),
+                vault: Some("Dev-Agents".into()),
+                item: Some("Dev SSH Key".into()),
+                field: Some("public_key".into()),
+                mode: AccessMode::ReadField,
+                capability_token: None,
+                category: Some("114".into()),
+                tags: vec!["dev".into()],
+            })
+            .await
+            .unwrap();
+        assert_eq!(pub_grant.decision, AuditDecision::AllowAuto);
 
         // RawReveal on Staging is denied by default_action = "deny"
         assert!(
@@ -1246,12 +1527,14 @@ mod tests {
                     field: None,
                     mode: AccessMode::RawReveal,
                     capability_token: None,
+                    category: Some("103".into()),
+                    tags: vec![],
                 })
                 .await
                 .is_err()
         );
 
-        // Session rule (read_field on Dev-Agents) enters pending queue -> approve session -> 2nd call hits lease!
+        // Session rule (read_field on Dev-Agents) enters pending queue -> approve session -> 2nd call on same item hits lease!
         let eng_clone = engine.clone();
         let auth_task = tokio::spawn(async move {
             eng_clone
@@ -1263,6 +1546,8 @@ mod tests {
                     field: Some("credential".into()),
                     mode: AccessMode::ReadField,
                     capability_token: None,
+                    category: Some("102".into()),
+                    tags: vec!["dev".into()],
                 })
                 .await
         });
@@ -1284,16 +1569,18 @@ mod tests {
         assert_eq!(first.decision, AuditDecision::ApprovedSession);
         assert!(first.lease_id.is_some());
 
-        // Second request hits session lease immediately with zero prompting!
+        // Second request for the same item hits the scoped session lease immediately with zero prompting!
         let second = engine
             .authorize(AuthzRequest {
                 caller: "agent".into(),
                 action: "read_field".into(),
                 vault: Some("Dev-Agents".into()),
-                item: Some("Another Item".into()),
-                field: Some("token".into()),
+                item: Some("GitHub Token".into()),
+                field: Some("credential".into()),
                 mode: AccessMode::ReadField,
                 capability_token: None,
+                category: Some("102".into()),
+                tags: vec!["dev".into()],
             })
             .await
             .unwrap();
@@ -1301,7 +1588,7 @@ mod tests {
         assert_eq!(second.lease_id, first.lease_id);
 
         // Capability token bypasses prompt for Staging blind_inject in non-interactive mode
-        let (cap_tok, _) = mint_capability_token(
+        let (cap_tok, cap_claims) = mint_capability_token(
             "test-lease-secret",
             "ci-runner",
             vec!["Staging".into()],
@@ -1318,10 +1605,16 @@ mod tests {
                 item: Some("API Key".into()),
                 field: Some("credential".into()),
                 mode: AccessMode::BlindInject,
-                capability_token: Some(cap_tok),
+                capability_token: Some(cap_tok.clone()),
+                category: Some("102".into()),
+                tags: vec![],
             })
             .await
             .unwrap();
         assert_eq!(cap_grant.decision, AuditDecision::CapabilityToken);
+
+        // Revoking a capability token JTI blocks reuse immediately
+        assert!(engine.revoke_lease(&cap_claims.jti).await);
+        assert!(engine.verify_lease_identity(&cap_tok).await.is_err());
     }
 }
