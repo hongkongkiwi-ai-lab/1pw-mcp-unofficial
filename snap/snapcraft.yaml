@@ -1,7 +1,7 @@
 name: 1pw-mcp
 base: core24
 adopt-info: onepw-mcp
-summary: Unofficial self-hosted 1Password (B5 / 2SKD / SRP-4096) client and MCP secret broker
+summary: Unofficial self-hosted 1Password client and MCP secret broker
 description: |
   1pw-mcp is an unofficial, self-hosted 1Password client and Model Context Protocol (MCP)
   secret broker written in Rust. It replaces repetitive per-shell Touch ID prompts with
