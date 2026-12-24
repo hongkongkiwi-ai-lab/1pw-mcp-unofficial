@@ -136,8 +136,20 @@ jobs:
           name: snap-${{ matrix.arch }}
           path: ${{ steps.snapcraft.outputs.snap }}
 
+      - name: Check Snapcraft credentials
+        id: check_snap
+        env:
+          SNAPCRAFT_STORE_CREDENTIALS: ${{ secrets.SNAPCRAFT_STORE_CREDENTIALS }}
+        run: |
+          if [ -n "${SNAPCRAFT_STORE_CREDENTIALS:-}" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=SNAPCRAFT_STORE_CREDENTIALS not set::Skipping Snapcraft Store publish; .snap artifact is still attached to the GitHub Release."
+          fi
+
       - name: Publish Snap to Snapcraft Store
-        if: startsWith(github.ref, 'refs/tags/v') && secrets.SNAPCRAFT_STORE_CREDENTIALS != ''
+        if: startsWith(github.ref, 'refs/tags/v') && steps.check_snap.outputs.configured == 'true'
         uses: snapcore/action-publish@v1
         env:
           SNAPCRAFT_STORE_CREDENTIALS: ${{ secrets.SNAPCRAFT_STORE_CREDENTIALS }}
@@ -283,16 +295,23 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
+      - name: Check Winget token
+        id: check_winget
+        env:
+          WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+        run: |
+          if [ -n "${WINGET_TOKEN:-}" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=WINGET_TOKEN not set::Add WINGET_TOKEN repository secret (classic PAT with public_repo scope) to auto-submit PRs to microsoft/winget-pkgs."
+          fi
+
       - name: Submit PR to microsoft/winget-pkgs
-        if: secrets.WINGET_TOKEN != ''
+        if: steps.check_winget.outputs.configured == 'true'
         uses: vedantmgoyal9/winget-releaser@v2
         with:
           identifier: HongKongKiwiAiLab.1pwMcp
           version: ${{ github.ref_name }}
           installers-regex: 'x86_64-pc-windows-msvc\.zip$'
           token: ${{ secrets.WINGET_TOKEN }}
-
-      - name: Notice if WINGET_TOKEN is not configured
-        if: secrets.WINGET_TOKEN == ''
-        run: |
-          echo "::notice title=WINGET_TOKEN not set::Add WINGET_TOKEN repository secret (classic PAT with public_repo scope) to auto-submit PRs to microsoft/winget-pkgs."
