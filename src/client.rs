@@ -3,7 +3,7 @@ use serde_json::Value;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-/// Target endpoint for connecting to a running `1pw-mcp serve` daemon.
+/// Target endpoint for connecting to a running `password-manager-mcp serve` daemon.
 #[derive(Clone, Debug)]
 pub enum DaemonEndpoint {
     Http(String),
@@ -54,7 +54,7 @@ impl DaemonEndpoint {
     }
 }
 
-/// Client for talking to an already-running `1pw-mcp serve` daemon over HTTP or Unix Domain Socket.
+/// Client for talking to an already-running `password-manager-mcp serve` daemon over HTTP or Unix Domain Socket.
 /// Enables true cross-agent session leases across Claude Desktop, Cursor, T3 Code, and CLI subshells.
 #[derive(Clone)]
 pub struct DaemonClient {

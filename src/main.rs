@@ -49,7 +49,7 @@ fn default_state_dir() -> Option<std::path::PathBuf> {
 
 #[derive(Args, Clone)]
 struct UnlockArgs {
-    /// Connect to a running `1pw-mcp serve` daemon over HTTP or Unix Domain Socket (e.g. `http://127.0.0.1:8787` or `unix:///path/to/1pw-mcp.sock`)
+    /// Connect to a running `password-manager-mcp serve` daemon over HTTP or Unix Domain Socket (e.g. `http://127.0.0.1:8787` or `unix:///path/to/password-manager-mcp.sock`)
     #[arg(long, env = "OP1_DAEMON")]
     daemon: Option<String>,
     /// API token used when talking to `--daemon`
@@ -426,7 +426,7 @@ enum Commands {
     },
     /// Launch lightweight macOS menu bar companion app (polls running daemon for status, pending approvals, leases, and Kill Switch)
     Tray {
-        /// Running daemon endpoint (`http://127.0.0.1:8787` or `unix:///path/to/1pw-mcp.sock`)
+        /// Running daemon endpoint (`http://127.0.0.1:8787` or `unix:///path/to/password-manager-mcp.sock`)
         #[arg(long, env = "OP1_DAEMON", default_value = "http://127.0.0.1:8787")]
         endpoint: String,
         #[arg(long, env = "OP1_API_TOKEN")]
@@ -488,7 +488,7 @@ enum Commands {
         #[command(subcommand)]
         action: AuditSubcommand,
     },
-    /// Approve a pending request on a running `1pw-mcp serve` broker
+    /// Approve a pending request on a running `password-manager-mcp serve` broker
     Approve {
         /// Request ID (e.g. req_...)
         req_id: String,
@@ -503,7 +503,7 @@ enum Commands {
         #[arg(long)]
         ttl: Option<u64>,
     },
-    /// Deny a pending request on a running `1pw-mcp serve` broker
+    /// Deny a pending request on a running `password-manager-mcp serve` broker
     Deny {
         /// Request ID (e.g. req_...)
         req_id: String,
@@ -528,7 +528,7 @@ enum Commands {
         /// Target client: claude-desktop | cursor | claude-code | t3-code
         #[arg(long, default_value = "claude-desktop")]
         client: String,
-        /// Optional running daemon endpoint (`unix:///path/to/1pw-mcp.sock` or `http://127.0.0.1:8787`) for shared cross-agent session leases
+        /// Optional running daemon endpoint (`unix:///path/to/password-manager-mcp.sock` or `http://127.0.0.1:8787`) for shared cross-agent session leases
         #[arg(long, env = "OP1_DAEMON")]
         daemon: Option<String>,
         #[arg(long, env = "OP1_SNAPSHOT", default_value = "/path/to/vault.1pw.json")]

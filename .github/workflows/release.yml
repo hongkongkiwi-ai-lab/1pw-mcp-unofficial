@@ -27,23 +27,23 @@ jobs:
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
             archive: tar.gz
-            bin: 1pw-mcp
+            bin: password-manager-mcp
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
             archive: tar.gz
-            bin: 1pw-mcp
+            bin: password-manager-mcp
           - target: x86_64-apple-darwin
             os: macos-latest
             archive: tar.gz
-            bin: 1pw-mcp
+            bin: password-manager-mcp
           - target: aarch64-apple-darwin
             os: macos-latest
             archive: tar.gz
-            bin: 1pw-mcp
+            bin: password-manager-mcp
           - target: x86_64-pc-windows-msvc
             os: windows-latest
             archive: zip
-            bin: 1pw-mcp.exe
+            bin: password-manager-mcp.exe
 
     runs-on: ${{ matrix.os }}
     steps:
@@ -70,11 +70,11 @@ jobs:
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: ${{ matrix.target }}
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: release-${{ matrix.target }}
 
@@ -88,7 +88,7 @@ jobs:
           mkdir -p dist
           cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" dist/
           cp README.md LICENSE SECURITY.md dist/
-          tar -czf "1pw-mcp-${{ steps.meta.outputs.tag }}-${{ matrix.target }}.tar.gz" -C dist .
+          tar -czf "password-manager-mcp-${{ steps.meta.outputs.tag }}-${{ matrix.target }}.tar.gz" -C dist .
 
       - name: Package archive (Windows)
         if: matrix.archive == 'zip'
@@ -97,12 +97,12 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin }}" dist/
           Copy-Item README.md, LICENSE, SECURITY.md dist/
-          Compress-Archive -Path dist/* -DestinationPath "1pw-mcp-${{ steps.meta.outputs.tag }}-${{ matrix.target }}.zip"
+          Compress-Archive -Path dist/* -DestinationPath "password-manager-mcp-${{ steps.meta.outputs.tag }}-${{ matrix.target }}.zip"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-${{ matrix.target }}
-          path: 1pw-mcp-${{ steps.meta.outputs.tag }}-${{ matrix.target }}.${{ matrix.archive }}
+          path: password-manager-mcp-${{ steps.meta.outputs.tag }}-${{ matrix.target }}.${{ matrix.archive }}
 
   snap:
     name: Build & Publish Snap (${{ matrix.arch }})
@@ -129,9 +129,9 @@ jobs:
 
       - name: Build Snap package
         id: snapcraft
-        uses: snapcore/action-build@v1
+        uses: snapcore/action-build@3bdaa03e1ba6bf59a65f84a751d943d549a54e79 # v1
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: snap-${{ matrix.arch }}
           path: ${{ steps.snapcraft.outputs.snap }}
@@ -150,7 +150,7 @@ jobs:
 
       - name: Publish Snap to Snapcraft Store
         if: startsWith(github.ref, 'refs/tags/v') && steps.check_snap.outputs.configured == 'true'
-        uses: snapcore/action-publish@v1
+        uses: snapcore/action-publish@214b86e5ca036ead1668c79afb81e550e6c54d40 # v1
         env:
           SNAPCRAFT_STORE_CREDENTIALS: ${{ secrets.SNAPCRAFT_STORE_CREDENTIALS }}
         with:
@@ -176,14 +176,14 @@ jobs:
           git checkout FETCH_HEAD
           git remote set-url origin "https://github.com/${GITHUB_REPOSITORY}.git"
 
-      - uses: docker/setup-qemu-action@v3
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
+      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/metadata-action@v5
+      - uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
         id: meta
         with:
           images: ghcr.io/${{ github.repository }}
@@ -191,7 +191,7 @@ jobs:
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=raw,value=latest
-      - uses: docker/build-push-action@v6
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           platforms: linux/amd64,linux/arm64
@@ -209,7 +209,7 @@ jobs:
       attestations: write
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: artifacts
           merge-multiple: true
@@ -221,28 +221,28 @@ jobs:
         run: |
           set -euo pipefail
           VERSION="${TAG#v}"
-          sha256sum 1pw-mcp-* > SHA256SUMS
+          sha256sum password-manager-mcp-* > SHA256SUMS
           cp SHA256SUMS checksums.txt
-          WIN_ZIP="1pw-mcp-${TAG}-x86_64-pc-windows-msvc.zip"
+          WIN_ZIP="password-manager-mcp-${TAG}-x86_64-pc-windows-msvc.zip"
           WIN_SHA=$(awk -v f="$WIN_ZIP" '$2 == f { print $1 }' SHA256SUMS)
-          cat > 1pw-mcp.scoop.json <<EOF
+          cat > password-manager-mcp.scoop.json <<EOF
           {
             "version": "${VERSION}",
             "description": "Unofficial self-hosted 1Password (B5 / 2SKD / SRP-4096) client and MCP secret broker",
-            "homepage": "https://github.com/hongkongkiwi-ai-lab/1pw-mcp-unofficial",
+            "homepage": "https://github.com/hongkongkiwi-ai-lab/password-manager-mcp",
             "license": "MIT",
             "architecture": {
               "64bit": {
-                "url": "https://github.com/hongkongkiwi-ai-lab/1pw-mcp-unofficial/releases/download/${TAG}/${WIN_ZIP}",
+                "url": "https://github.com/hongkongkiwi-ai-lab/password-manager-mcp/releases/download/${TAG}/${WIN_ZIP}",
                 "hash": "${WIN_SHA}"
               }
             },
-            "bin": "1pw-mcp.exe",
+            "bin": "password-manager-mcp.exe",
             "checkver": "github",
             "autoupdate": {
               "architecture": {
                 "64bit": {
-                  "url": "https://github.com/hongkongkiwi-ai-lab/1pw-mcp-unofficial/releases/download/v\$version/1pw-mcp-v\$version-x86_64-pc-windows-msvc.zip"
+                  "url": "https://github.com/hongkongkiwi-ai-lab/password-manager-mcp/releases/download/v\$version/password-manager-mcp-v\$version-x86_64-pc-windows-msvc.zip"
                 }
               },
               "hash": {
@@ -253,17 +253,17 @@ jobs:
           EOF
 
       - name: Attest build provenance
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
-          subject-path: "artifacts/1pw-mcp-*"
+          subject-path: "artifacts/password-manager-mcp-*"
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           generate_release_notes: true
           files: |
-            artifacts/1pw-mcp-*
-            artifacts/1pw-mcp.scoop.json
+            artifacts/password-manager-mcp-*
+            artifacts/password-manager-mcp.scoop.json
             artifacts/SHA256SUMS
             artifacts/checksums.txt
 
@@ -309,9 +309,9 @@ jobs:
 
       - name: Submit PR to microsoft/winget-pkgs
         if: steps.check_winget.outputs.configured == 'true'
-        uses: vedantmgoyal9/winget-releaser@v2
+        uses: vedantmgoyal9/winget-releaser@b7370d4d152efdce803a26cc6ca9eee58cb2ad54 # v2
         with:
-          identifier: HongKongKiwiAiLab.1pwMcp
+          identifier: HongKongKiwiAiLab.PasswordManagerMcp
           version: ${{ github.ref_name }}
           installers-regex: 'x86_64-pc-windows-msvc\.zip$'
           token: ${{ secrets.WINGET_TOKEN }}

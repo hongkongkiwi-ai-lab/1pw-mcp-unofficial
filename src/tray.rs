@@ -1,7 +1,7 @@
 use crate::error::{OpError, Result};
 
 /// Launch a lightweight native macOS menu bar companion (`NSStatusBar`) that polls the running
-/// `1pw-mcp serve` daemon (over HTTP via `URLSession` or Unix Domain Socket via POSIX `AF_UNIX`),
+/// `password-manager-mcp serve` daemon (over HTTP via `URLSession` or Unix Domain Socket via POSIX `AF_UNIX`),
 /// displays lock state / active leases / pending approvals with risk scores, and offers one-click
 /// Approve, Deny, Revoke Leases, and Kill Switch actions without ever spawning `curl` or exposing
 /// tokens in process arguments.

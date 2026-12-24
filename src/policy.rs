@@ -26,7 +26,7 @@ type HmacSha256 = Hmac<Sha256>;
 pub enum AccessMode {
     /// Vault/item listing, search, and redacted `get_item` (no concealed secrets).
     Metadata,
-    /// `1pw-mcp run`: injects `op://` secrets into subprocess env without returning them to LLM.
+    /// `password-manager-mcp run`: injects `op://` secrets into subprocess env without returning them to LLM.
     BlindInject,
     /// Reading a single field value (`op_read_field`, `GET /api/v1/items/{id}/fields/{field}`).
     ReadField,

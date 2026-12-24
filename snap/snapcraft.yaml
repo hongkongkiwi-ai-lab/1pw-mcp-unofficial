@@ -1,22 +1,23 @@
-name: 1pw-mcp
+name: password-manager-mcp
 base: core24
-adopt-info: onepw-mcp
-summary: Unofficial self-hosted 1Password client and MCP secret broker
+adopt-info: password-manager-mcp
+summary: Self-hosted password manager MCP secret broker (1Password + Bitwarden)
 description: |
-  1pw-mcp is an unofficial, self-hosted 1Password client and Model Context Protocol (MCP)
-  secret broker written in Rust. It replaces repetitive per-shell Touch ID prompts with
-  a memory-hardened, policy-governed local daemon supporting scoped session leases,
-  deterministic + fast-model AI risk guardrails, blind secret injection (`1pw-mcp run`),
-  live RFC 6238 TOTP generation, SSH key metadata/private key policies, and tamper-evident
-  SHA-256 hash-chained audit logs.
+  password-manager-mcp is a self-hosted password manager client and Model Context Protocol
+  (MCP) secret broker written in Rust, supporting 1Password (B5 / 2SKD / SRP-4096) and
+  Bitwarden (official cloud and self-hosted / Vaultwarden) with multi-account support. It
+  replaces repetitive per-shell Touch ID prompts with a memory-hardened, policy-governed
+  local daemon supporting scoped session leases, deterministic + fast-model AI risk
+  guardrails, blind secret injection, live RFC 6238 TOTP generation, SSH key metadata and
+  private-key policies, and tamper-evident SHA-256 hash-chained audit logs.
 
-  Disclaimer: This project is unofficial and is not affiliated with, endorsed by,
-  or supported by 1Password (AgileBits Inc.).
+  Disclaimer: This project is unofficial and is not affiliated with, endorsed by, or
+  supported by 1Password (AgileBits Inc.) or Bitwarden Inc.
 
 license: MIT
-website: https://github.com/hongkongkiwi-ai-lab/1pw-mcp-unofficial
-source-code: https://github.com/hongkongkiwi-ai-lab/1pw-mcp-unofficial
-issues: https://github.com/hongkongkiwi-ai-lab/1pw-mcp-unofficial/issues
+website: https://github.com/hongkongkiwi-ai-lab/password-manager-mcp
+source-code: https://github.com/hongkongkiwi-ai-lab/password-manager-mcp
+issues: https://github.com/hongkongkiwi-ai-lab/password-manager-mcp/issues
 grade: stable
 confinement: strict
 
@@ -25,8 +26,8 @@ platforms:
   arm64:
 
 apps:
-  1pw-mcp:
-    command: bin/1pw-mcp
+  password-manager-mcp:
+    command: bin/password-manager-mcp
     plugs:
       - home
       - network
@@ -34,7 +35,7 @@ apps:
       - password-manager-service
 
 parts:
-  onepw-mcp:
+  password-manager-mcp:
     plugin: rust
     source: .
     rust-channel: stable
