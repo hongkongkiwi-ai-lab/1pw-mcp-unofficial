@@ -1,0 +1,20 @@
+# Rust build artifacts
+/target
+Cargo.lock
+
+# Local encrypted snapshots and secret files (NEVER commit)
+*.1pw.json
+*.op1.json
+*.secret
+*.key
+.env
+.env.*
+secrets/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.idea/
+.vscode/

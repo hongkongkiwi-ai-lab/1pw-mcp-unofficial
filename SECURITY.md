@@ -1,0 +1,49 @@
+# Security Policy
+
+## Scope & Disclaimer
+
+`1pw-mcp` is an **unofficial**, independent implementation of 1Password's client-side cryptographic protocols (2SKD, SRP-4096, JWE/Keysets) and a local/self-hosted MCP secret broker. It is not affiliated with, endorsed by, or supported by 1Password (AgileBits Inc.).
+
+Because this tool handles Master Passwords, Secret Keys, and decrypted vault items, **treat any deployment as high-privilege infrastructure**.
+
+## Security Architecture
+
+- **Zero-Knowledge Client-Side Cryptography**:
+  - Account Unlock Key (AUK) derived via 2SKD (`NFKD` normalization + `HKDF-SHA256` + `PBKDF2-HMAC-SHA256` + XOR).
+  - Live authentication via `SRP-4096` (`RFC 5054` 4096-bit group, `SHA-256`) with server proof (`M`) verification and `X-AgileBits-MAC` request signing.
+  - Keysets and vaults decrypted locally with `AES-256-GCM` and `RSA-OAEP`.
+- **Memory Hygiene**:
+  - Secret keys, AUKs, SRP session keys, AES-256-GCM keyrings, intermediate JWK plaintext buffers, and decrypted vault/item strings are wrapped in `zeroize` / `Zeroizing` and scrubbed on `Drop`, `op_lock`, TTL expiry, or `SIGINT`/`SIGTERM`.
+  - Debug formatters (`Debug`) on `SecretKey` and `AccountUnlockKey` redact secret material.
+- **Least-Privilege Broker Controls**:
+  - `--allow-vaults` / `OP1_ALLOW_VAULTS` restricts which vaults are decrypted into memory (non-allowed vaults are never exposed).
+  - `--ttl-secs` / `OP1_TTL_SECS` automatically locks and zeroizes the broker after inactivity/expiry (default `3600s`).
+  - `op_get_item` and `GET /api/v1/items/{id}` redact all `CONCEALED` / `PASSWORD` fields (including nested `sections[].fields[]` and `passwordHistory[]`) unless `reveal=true` is explicitly requested.
+  - `1pw-mcp run` performs **blind secret injection**: resolves `op://<vault>/<item>/<field>` env vars, locks the broker, and passes secrets directly to the child process without printing them to stdout or LLM chat history.
+- **Network & File Hardening**:
+  - `1pw-mcp serve` defaults to `127.0.0.1:8787` and **refuses to bind to non-loopback interfaces** without `--token` / `OP1_API_TOKEN` (unless `--allow-unauthenticated` is explicitly passed).
+  - Bearer token verification compares `SHA-256` digests in constant time (`subtle::ConstantTimeEq`) to prevent timing and length side-channels.
+  - Encrypted snapshot files are written with `0o600` permissions on Unix.
+  - Credentials can be supplied via `--password-file` / `--secret-key-file` (e.g., Docker/systemd secrets) or environment variables rather than CLI arguments (which appear in `ps`).
+
+## Recommended Deployment Practices
+
+1. **Isolate Agent Vaults**: Never grant an AI agent access to your personal or production admin vaults. Create a dedicated vault (e.g. `Dev-Agents`) and enforce `--allow-vaults Dev-Agents`.
+2. **Prefer Blind Injection (`1pw-mcp run`)**: Whenever possible, inject secrets into subprocess environments instead of returning raw secrets into an LLM's context window.
+3. **Avoid CLI Flags for Secrets**: Use `--password-file` / `--secret-key-file` or environment variables (`OP1_PASSWORD`, `OP1_SECRET_KEY`) so secrets do not appear in shell history or process listings.
+4. **Terminate TLS in Front of `serve`**: If exposing `1pw-mcp serve` beyond loopback, always place it behind a TLS-terminating reverse proxy (e.g. Caddy, Nginx, Tailscale) and set a high-entropy `OP1_API_TOKEN`.
+5. **Never Commit Snapshots**: Keep `*.1pw.json` files outside git repositories (already excluded in `.gitignore`).
+
+## Reporting a Vulnerability
+
+If you discover a security vulnerability in `1pw-mcp`, please **do not** open a public GitHub issue.
+
+Instead, report it privately via GitHub Security Advisories:
+https://github.com/hongkongkiwi-ai-lab/1pw-mcp-unofficial/security/advisories/new
+
+Include:
+- A description of the vulnerability and its potential impact.
+- Steps to reproduce or a proof of concept.
+- Any suggested mitigations or patches.
+
+We aim to acknowledge reports within 48 hours and coordinate a fix before public disclosure.

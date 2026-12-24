@@ -1,0 +1,46 @@
+[package]
+name = "onepw-mcp"
+version = "0.1.0"
+edition = "2024"
+description = "Unofficial self-hosted 1Password (B5 / 2SKD / SRP-4096) client with CLI, MCP stdio, and MCP HTTP"
+license = "MIT"
+repository = "https://github.com/hongkongkiwi-ai-lab/1pw-mcp-unofficial"
+homepage = "https://github.com/hongkongkiwi-ai-lab/1pw-mcp-unofficial"
+readme = "README.md"
+keywords = ["1password", "mcp", "secrets", "srp", "cli"]
+categories = ["command-line-utilities", "cryptography"]
+
+[lib]
+name = "onepw_mcp"
+path = "src/lib.rs"
+
+[[bin]]
+name = "1pw-mcp"
+path = "src/main.rs"
+
+[dependencies]
+aes-gcm = "0.10"
+anyhow = "1.0"
+axum = "0.8"
+base64 = "0.22"
+clap = { version = "4.5", features = ["derive", "env"] }
+hex = "0.4"
+hkdf = "0.12"
+hmac = "0.12"
+num-bigint = { version = "0.4", features = ["rand"] }
+pbkdf2 = { version = "0.12", features = ["hmac"] }
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rsa = { version = "0.9", features = ["sha1", "sha2"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha1 = "0.10"
+sha2 = "0.10"
+subtle = "2.6"
+thiserror = "2.0"
+tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "net", "sync", "io-std", "io-util", "process", "signal", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+unicode-normalization = "0.1"
+uuid = { version = "1.12", features = ["v4"] }
+zeroize = { version = "1.8", features = ["derive"] }
