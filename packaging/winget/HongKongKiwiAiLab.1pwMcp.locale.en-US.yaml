@@ -1,0 +1,28 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+PackageIdentifier: HongKongKiwiAiLab.1pwMcp
+PackageVersion: 0.3.1
+PackageLocale: en-US
+Publisher: hongkongkiwi-ai-lab
+PublisherUrl: https://github.com/hongkongkiwi-ai-lab
+PublisherSupportUrl: https://github.com/hongkongkiwi-ai-lab/1pw-mcp-unofficial/issues
+PackageName: 1pw-mcp
+PackageUrl: https://github.com/hongkongkiwi-ai-lab/1pw-mcp-unofficial
+License: MIT
+LicenseUrl: https://github.com/hongkongkiwi-ai-lab/1pw-mcp-unofficial/blob/main/LICENSE
+ShortDescription: Unofficial self-hosted 1Password (B5 / 2SKD / SRP-4096) client and MCP secret broker
+Description: >-
+  1pw-mcp is an unofficial, self-hosted 1Password client and Model Context Protocol (MCP)
+  secret broker written in Rust. It provides scoped session leases, deterministic and
+  fast-model AI risk guardrails, blind secret injection, live TOTP generation, SSH key
+  policies, and tamper-evident SHA-256 audit logs.
+Moniker: 1pw-mcp
+Tags:
+  - 1password
+  - mcp
+  - secrets
+  - cli
+  - security
+  - broker
+  - rust
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

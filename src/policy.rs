@@ -322,8 +322,17 @@ impl Lease {
         now_unix() >= self.expires_at_unix
     }
 
-    pub fn matches(&self, vault: Option<&str>, item: Option<&str>, mode: AccessMode) -> bool {
+    pub fn matches(
+        &self,
+        caller: &str,
+        vault: Option<&str>,
+        item: Option<&str>,
+        mode: AccessMode,
+    ) -> bool {
         if self.is_expired() {
+            return false;
+        }
+        if self.caller != caller {
             return false;
         }
         if !self.modes.contains(&mode) {
@@ -684,9 +693,9 @@ impl PolicyEngine {
                 })
             }
             ApprovalOutcome::ApproveSession { ttl_secs } => {
-                // Only mint a session lease if policy allows Session (not Always).
+                // Only mint a session lease if policy allows Session (not Always) and vault+item are explicit.
                 let lease_id = if action == PolicyAction::Session {
-                    Some(self.mint_session_lease(&req, ttl_secs).await)
+                    self.mint_session_lease(&req, ttl_secs).await
                 } else {
                     None
                 };
@@ -905,7 +914,14 @@ impl PolicyEngine {
         let guard = self.leases.read().await;
         guard
             .values()
-            .find(|l| l.matches(req.vault.as_deref(), req.item.as_deref(), req.mode))
+            .find(|l| {
+                l.matches(
+                    &req.caller,
+                    req.vault.as_deref(),
+                    req.item.as_deref(),
+                    req.mode,
+                )
+            })
             .map(|l| l.id.clone())
     }
 
@@ -941,16 +957,18 @@ impl PolicyEngine {
         }
     }
 
-    async fn mint_session_lease(&self, req: &AuthzRequest, ttl_secs: u64) -> String {
+    async fn mint_session_lease(&self, req: &AuthzRequest, ttl_secs: u64) -> Option<String> {
+        // Never mint a blanket wildcard session lease when vault or item is unspecified;
+        // degrade safely to ApproveOnce instead.
+        let vault = req.vault.as_deref().filter(|s| !s.is_empty())?;
+        let item = req.item.as_deref().filter(|s| !s.is_empty())?;
         let clamped_ttl = ttl_secs.clamp(1, 86_400);
         let id = format!("lease_{}", uuid::Uuid::new_v4().simple());
-        // Scope session leases tightly to the approved vault and item (avoiding blanket wildcard expansion).
-        let scoped_item = req.item.clone().unwrap_or_else(|| "*".into());
         let lease = Lease {
             id: id.clone(),
             caller: req.caller.clone(),
-            vaults: vec![req.vault.clone().unwrap_or_else(|| "*".into())],
-            items: vec![scoped_item],
+            vaults: vec![vault.to_string()],
+            items: vec![item.to_string()],
             modes: vec![req.mode],
             created_at: Utc::now().to_rfc3339(),
             expires_at_unix: now_unix().saturating_add(clamped_ttl),
@@ -959,7 +977,7 @@ impl PolicyEngine {
         let mut guard = self.leases.write().await;
         guard.retain(|_, l| !l.is_expired());
         guard.insert(id.clone(), lease);
-        id
+        Some(id)
     }
 
     pub fn verify_callback(&self, req_id: &str, decision: &str, exp: u64, sig: &str) -> Result<()> {
@@ -1013,6 +1031,7 @@ impl PolicyEngine {
         risk: &RiskAssessment,
     ) -> ApprovalOutcome {
         const MAX_PENDING_APPROVALS: usize = 64;
+        const MAX_PENDING_PER_CALLER: usize = 8;
         let (tx, rx) = oneshot::channel();
         let summary = PendingApprovalSummary {
             req_id: req_id.to_string(),
@@ -1030,9 +1049,15 @@ impl PolicyEngine {
         };
         {
             let mut guard = self.pending.write().await;
-            if guard.len() >= MAX_PENDING_APPROVALS {
+            let caller_pending = guard
+                .values()
+                .filter(|p| p.summary.caller == req.caller)
+                .count();
+            if guard.len() >= MAX_PENDING_APPROVALS || caller_pending >= MAX_PENDING_PER_CALLER {
                 tracing::warn!(
                     max = MAX_PENDING_APPROVALS,
+                    caller_pending = caller_pending,
+                    caller = %req.caller,
                     "Pending approval queue full; failing closed"
                 );
                 return ApprovalOutcome::Deny;

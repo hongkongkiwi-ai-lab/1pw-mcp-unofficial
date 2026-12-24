@@ -239,6 +239,16 @@ impl AuditLogger {
             entry_sha256: String::new(),
         };
         entry.entry_sha256 = compute_entry_hash(&entry);
+
+        // Persist to disk BEFORE advancing `last_hash` so a disk write failure never
+        // desynchronizes the on-disk SHA-256 hash chain.
+        if let Some(ref path) = guard.path
+            && let Err(e) = append_jsonl(path, &entry)
+        {
+            tracing::error!(error = %e, path = %path.display(), "Failed to append audit entry; hash chain not advanced");
+            return entry;
+        }
+
         guard.last_hash = entry.entry_sha256.clone();
 
         if guard.recent.len() == IN_MEMORY_RING_LIMIT {
@@ -246,17 +256,11 @@ impl AuditLogger {
         }
         guard.recent.push_back(entry.clone());
 
-        if let Some(ref path) = guard.path
-            && let Err(e) = append_jsonl(path, &entry)
-        {
-            tracing::error!(error = %e, path = %path.display(), "Failed to append audit entry");
-        }
-
         entry
     }
 
     pub fn tail(&self, limit: usize) -> Vec<AuditEntry> {
-        let guard = self.inner.lock().expect("audit lock poisoned");
+        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let n = limit.min(guard.recent.len());
         guard
             .recent

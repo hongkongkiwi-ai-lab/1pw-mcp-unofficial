@@ -117,7 +117,9 @@ impl B5Client {
         Self {
             base_url,
             http: Client::builder()
-                .user_agent("1pw-mcp/0.1.0")
+                .user_agent("1pw-mcp/0.3.1")
+                .min_tls_version(reqwest::tls::Version::TLS_1_2)
+                .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(Duration::from_secs(10))
                 .timeout(Duration::from_secs(30))
                 .build()

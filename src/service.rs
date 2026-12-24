@@ -274,13 +274,13 @@ pub fn uninstall_service() -> Result<PathBuf> {
     {
         let uid = get_uid_string();
         let domain = format!("gui/{uid}");
-        let _ = Command::new("launchctl")
+        let _ = Command::new("/bin/launchctl")
             .args(["bootout", &domain, &path.display().to_string()])
             .output();
     }
     #[cfg(target_os = "linux")]
     {
-        let _ = Command::new("systemctl")
+        let _ = Command::new("/usr/bin/systemctl")
             .args(["--user", "disable", "--now", SYSTEMD_UNIT])
             .output();
     }
@@ -289,7 +289,7 @@ pub fn uninstall_service() -> Result<PathBuf> {
     }
     #[cfg(target_os = "linux")]
     {
-        let _ = Command::new("systemctl")
+        let _ = Command::new("/usr/bin/systemctl")
             .args(["--user", "daemon-reload"])
             .output();
     }
@@ -304,7 +304,10 @@ pub fn service_status() -> Result<serde_json::Value> {
         {
             let uid = get_uid_string();
             let target = format!("gui/{uid}/{LAUNCHD_LABEL}");
-            match Command::new("launchctl").args(["print", &target]).output() {
+            match Command::new("/bin/launchctl")
+                .args(["print", &target])
+                .output()
+            {
                 Ok(o) => (
                     o.status.success(),
                     String::from_utf8_lossy(&o.stdout)
@@ -318,7 +321,7 @@ pub fn service_status() -> Result<serde_json::Value> {
         }
         #[cfg(target_os = "linux")]
         {
-            match Command::new("systemctl")
+            match Command::new("/usr/bin/systemctl")
                 .args(["--user", "is-active", SYSTEMD_UNIT])
                 .output()
             {
@@ -345,7 +348,7 @@ pub fn service_status() -> Result<serde_json::Value> {
 
 #[cfg(target_os = "macos")]
 fn get_uid_string() -> String {
-    Command::new("id")
+    Command::new("/usr/bin/id")
         .arg("-u")
         .output()
         .ok()

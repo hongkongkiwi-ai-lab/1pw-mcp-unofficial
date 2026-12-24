@@ -426,12 +426,13 @@ async fn policy_session_lease_webhooks_ui_and_audit_end_to_end() {
         json!("ghp_demo_self_hosted_secret_token_12345")
     );
 
-    // Second request succeeds immediately via session lease (zero approval prompt!)
+    // Second request from the same caller succeeds immediately via session lease (zero approval prompt!)
     let second_field: serde_json::Value = client
         .get(format!(
             "{base}/api/v1/items/GitHub%20Personal%20Access%20Token/fields/credential"
         ))
         .bearer_auth("api-tok")
+        .header("X-OP1-Caller", "claude-agent")
         .send()
         .await
         .unwrap()

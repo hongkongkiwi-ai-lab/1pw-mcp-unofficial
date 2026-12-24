@@ -5,12 +5,14 @@ on:
     tags:
       - "v*.*.*"
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build/publish (e.g. v0.3.1); defaults to current ref"
+        required: false
+        type: string
 
 permissions:
-  contents: write
-  packages: write
-  id-token: write
-  attestations: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -49,11 +51,24 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          TARGET_REF: ${{ github.event.inputs.tag || github.ref }}
         run: |
           git clone --depth=1 --no-checkout "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" .
-          git fetch --depth=1 origin "${GITHUB_REF}" || git fetch --depth=1 origin "${GITHUB_SHA}"
+          git fetch --depth=1 origin "${TARGET_REF}" || git fetch --depth=1 origin "${GITHUB_SHA}"
           git checkout FETCH_HEAD
           git remote set-url origin "https://github.com/${GITHUB_REPOSITORY}.git"
+
+      - name: Resolve release tag
+        id: meta
+        shell: bash
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          if [[ "$TAG" != v* ]]; then
+            VER=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)
+            TAG="v${VER}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -64,7 +79,7 @@ jobs:
           key: release-${{ matrix.target }}
 
       - name: Build release binary
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --release --locked --target ${{ matrix.target }}
 
       - name: Package archive (Unix)
         if: matrix.archive == 'tar.gz'
@@ -73,7 +88,7 @@ jobs:
           mkdir -p dist
           cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" dist/
           cp README.md LICENSE SECURITY.md dist/
-          tar -czf "1pw-mcp-${{ matrix.target }}.tar.gz" -C dist .
+          tar -czf "1pw-mcp-${{ steps.meta.outputs.tag }}-${{ matrix.target }}.tar.gz" -C dist .
 
       - name: Package archive (Windows)
         if: matrix.archive == 'zip'
@@ -82,17 +97,61 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin }}" dist/
           Copy-Item README.md, LICENSE, SECURITY.md dist/
-          Compress-Archive -Path dist/* -DestinationPath "1pw-mcp-${{ matrix.target }}.zip"
+          Compress-Archive -Path dist/* -DestinationPath "1pw-mcp-${{ steps.meta.outputs.tag }}-${{ matrix.target }}.zip"
 
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.target }}
-          path: 1pw-mcp-${{ matrix.target }}.${{ matrix.archive }}
+          path: 1pw-mcp-${{ steps.meta.outputs.tag }}-${{ matrix.target }}.${{ matrix.archive }}
+
+  snap:
+    name: Build & Publish Snap (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            os: ubuntu-latest
+          - arch: arm64
+            os: ubuntu-24.04-arm
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout (SHA-256 compatible)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_REF: ${{ github.event.inputs.tag || github.ref }}
+        run: |
+          git clone --depth=1 --no-checkout "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" .
+          git fetch --depth=1 origin "${TARGET_REF}" || git fetch --depth=1 origin "${GITHUB_SHA}"
+          git checkout FETCH_HEAD
+          git remote set-url origin "https://github.com/${GITHUB_REPOSITORY}.git"
+
+      - name: Build Snap package
+        id: snapcraft
+        uses: snapcore/action-build@v1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: snap-${{ matrix.arch }}
+          path: ${{ steps.snapcraft.outputs.snap }}
+
+      - name: Publish Snap to Snapcraft Store
+        if: startsWith(github.ref, 'refs/tags/v') && secrets.SNAPCRAFT_STORE_CREDENTIALS != ''
+        uses: snapcore/action-publish@v1
+        env:
+          SNAPCRAFT_STORE_CREDENTIALS: ${{ secrets.SNAPCRAFT_STORE_CREDENTIALS }}
+        with:
+          snap: ${{ steps.snapcraft.outputs.snap }}
+          release: stable
 
   docker:
     name: Publish Docker Image (GHCR)
     needs: build
     if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: read
+      packages: write
     runs-on: ubuntu-latest
     steps:
       - name: Checkout (SHA-256 compatible)
@@ -130,8 +189,12 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build, snap]
+    if: always() && needs.build.result == 'success' && startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -139,9 +202,43 @@ jobs:
           path: artifacts
           merge-multiple: true
 
-      - name: Generate SHA-256 checksums
+      - name: Generate SHA256SUMS and Scoop manifest
         working-directory: artifacts
-        run: sha256sum 1pw-mcp-* > checksums.txt
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          VERSION="${TAG#v}"
+          sha256sum 1pw-mcp-* > SHA256SUMS
+          cp SHA256SUMS checksums.txt
+          WIN_ZIP="1pw-mcp-${TAG}-x86_64-pc-windows-msvc.zip"
+          WIN_SHA=$(awk -v f="$WIN_ZIP" '$2 == f { print $1 }' SHA256SUMS)
+          cat > 1pw-mcp.scoop.json <<EOF
+          {
+            "version": "${VERSION}",
+            "description": "Unofficial self-hosted 1Password (B5 / 2SKD / SRP-4096) client and MCP secret broker",
+            "homepage": "https://github.com/hongkongkiwi-ai-lab/1pw-mcp-unofficial",
+            "license": "MIT",
+            "architecture": {
+              "64bit": {
+                "url": "https://github.com/hongkongkiwi-ai-lab/1pw-mcp-unofficial/releases/download/${TAG}/${WIN_ZIP}",
+                "hash": "${WIN_SHA}"
+              }
+            },
+            "bin": "1pw-mcp.exe",
+            "checkver": "github",
+            "autoupdate": {
+              "architecture": {
+                "64bit": {
+                  "url": "https://github.com/hongkongkiwi-ai-lab/1pw-mcp-unofficial/releases/download/v\$version/1pw-mcp-v\$version-x86_64-pc-windows-msvc.zip"
+                }
+              },
+              "hash": {
+                "url": "\$baseurl/SHA256SUMS"
+              }
+            }
+          }
+          EOF
 
       - name: Attest build provenance
         uses: actions/attest-build-provenance@v2
@@ -154,4 +251,48 @@ jobs:
           generate_release_notes: true
           files: |
             artifacts/1pw-mcp-*
+            artifacts/1pw-mcp.scoop.json
+            artifacts/SHA256SUMS
             artifacts/checksums.txt
+
+  homebrew:
+    name: Trigger Unified Homebrew Tap Update
+    needs: publish
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Dispatch release-published to hongkongkiwi-ai-lab/homebrew-tap
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if [ -z "${TAP_TOKEN:-}" ]; then
+            echo "::notice title=HOMEBREW_TAP_TOKEN not set::Skipping immediate dispatch; hongkongkiwi-ai-lab/homebrew-tap auto-update cron will sync daily."
+            exit 0
+          fi
+          curl -fsSL -X POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${TAP_TOKEN}" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/hongkongkiwi-ai-lab/homebrew-tap/dispatches" \
+            -d "{\"event_type\":\"release-published\",\"client_payload\":{\"formula\":\"onepw-mcp\",\"tag\":\"${TAG}\"}}"
+
+  winget:
+    name: Publish to Winget (winget-pkgs)
+    needs: publish
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Submit PR to microsoft/winget-pkgs
+        if: secrets.WINGET_TOKEN != ''
+        uses: vedantmgoyal9/winget-releaser@v2
+        with:
+          identifier: HongKongKiwiAiLab.1pwMcp
+          version: ${{ github.ref_name }}
+          installers-regex: 'x86_64-pc-windows-msvc\.zip$'
+          token: ${{ secrets.WINGET_TOKEN }}
+
+      - name: Notice if WINGET_TOKEN is not configured
+        if: secrets.WINGET_TOKEN == ''
+        run: |
+          echo "::notice title=WINGET_TOKEN not set::Add WINGET_TOKEN repository secret (classic PAT with public_repo scope) to auto-submit PRs to microsoft/winget-pkgs."

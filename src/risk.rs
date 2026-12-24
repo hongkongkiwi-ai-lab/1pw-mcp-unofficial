@@ -356,6 +356,40 @@ struct FastModelJson {
     reason: String,
 }
 
+/// Validate fast-model endpoint URL against non-HTTP(S) schemes and cloud metadata SSRF targets.
+fn is_safe_model_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    if !(lower.starts_with("https://") || lower.starts_with("http://")) {
+        return false;
+    }
+    let host_port = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))
+        .unwrap_or("")
+        .split('/')
+        .next()
+        .unwrap_or("");
+    let host = if host_port.starts_with('[') {
+        host_port
+            .split(']')
+            .next()
+            .unwrap_or("")
+            .trim_start_matches('[')
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    !matches!(
+        host,
+        "" | "0.0.0.0"
+            | "169.254.169.254"
+            | "169.254.170.2"
+            | "metadata.google.internal"
+            | "metadata"
+            | "fd00:ec2::254"
+    ) && !host.starts_with("169.254.")
+        && !host.starts_with("::ffff:169.254.")
+}
+
 async fn query_fast_model(
     url: &str,
     model: &str,
@@ -363,6 +397,9 @@ async fn query_fast_model(
     timeout_ms: u64,
     ctx: &RiskContext<'_>,
 ) -> std::result::Result<(u8, String), String> {
+    if !is_safe_model_url(url) {
+        return Err(format!("blocked unsafe risk model URL '{url}'"));
+    }
     let client = reqwest::Client::builder()
         .user_agent("1pw-mcp-risk/0.3.0")
         .redirect(reqwest::redirect::Policy::none())
