@@ -1,4 +1,5 @@
 use crate::audit::{AuditDecision, AuditEntry, AuditLogger};
+use crate::auth::ApiTokenConfig;
 use crate::crypto::jwe::{b64_decode, b64url_encode};
 use crate::error::{OpError, Result};
 use crate::webhook::{WebhookConfig, WebhookEvent, dispatch_webhooks};
@@ -77,8 +78,10 @@ pub enum ApprovalMode {
     NonInteractive,
     /// Interactive terminal prompt on `/dev/tty` or stdin.
     Prompt,
-    /// Native OS dialog (macOS `osascript` dialog; fails closed on unsupported platforms).
+    /// Native OS dialog (macOS Touch ID / `osascript` dialog; fails closed on unsupported platforms).
     Native,
+    /// macOS Touch ID / biometric authentication (`LAContext`; fails closed if unavailable).
+    TouchId,
     /// Queues a pending approval, fires outgoing webhooks, and waits for API/UI/CLI approval.
     Webhook,
 }
@@ -89,9 +92,10 @@ impl ApprovalMode {
             "non-interactive" | "non_interactive" | "headless" => Ok(Self::NonInteractive),
             "prompt" | "tty" => Ok(Self::Prompt),
             "native" | "dialog" | "macos" => Ok(Self::Native),
+            "touchid" | "touch-id" | "touch_id" | "biometric" => Ok(Self::TouchId),
             "webhook" | "remote" | "queue" => Ok(Self::Webhook),
             other => Err(OpError::Protocol(format!(
-                "invalid approval mode '{other}' (expected: non-interactive, prompt, native, webhook)"
+                "invalid approval mode '{other}' (expected: non-interactive, prompt, native, touchid, webhook)"
             ))),
         }
     }
@@ -137,6 +141,8 @@ pub struct PolicyConfig {
     #[serde(default)]
     pub webhooks: Vec<WebhookConfig>,
     #[serde(default)]
+    pub api_tokens: Vec<ApiTokenConfig>,
+    #[serde(default)]
     pub rules: Vec<PolicyRule>,
 }
 
@@ -164,6 +170,7 @@ impl Default for PolicyConfig {
             approval_timeout_secs: 60,
             public_base_url: None,
             webhooks: Vec::new(),
+            api_tokens: Vec::new(),
             rules: Vec::new(),
         }
     }
@@ -760,6 +767,21 @@ impl PolicyEngine {
         id
     }
 
+    pub fn verify_callback(&self, req_id: &str, decision: &str, exp: u64, sig: &str) -> Result<()> {
+        let secret = self.lease_secret.as_ref().ok_or_else(|| {
+            OpError::Unauthorized("lease_secret not configured for callbacks".into())
+        })?;
+        verify_approval_callback(secret.as_str(), req_id, decision, exp, sig)
+    }
+
+    pub fn verify_lease_identity(&self, token: &str) -> Result<CapabilityClaims> {
+        let secret = self
+            .lease_secret
+            .as_ref()
+            .ok_or_else(|| OpError::Unauthorized("lease_secret not configured".into()))?;
+        verify_capability_token(secret.as_str(), token)
+    }
+
     async fn request_approval(
         &self,
         req_id: &str,
@@ -771,6 +793,9 @@ impl PolicyEngine {
             ApprovalMode::NonInteractive => ApprovalOutcome::Deny,
             ApprovalMode::Prompt => prompt_tty(req, action, ttl_secs).await,
             ApprovalMode::Native => prompt_native_dialog(req, action, ttl_secs).await,
+            ApprovalMode::TouchId => prompt_macos_touchid(req, action, ttl_secs)
+                .await
+                .unwrap_or(ApprovalOutcome::Deny),
             ApprovalMode::Webhook => self.request_webhook_approval(req_id, req, ttl_secs).await,
         }
     }
@@ -811,6 +836,24 @@ impl PolicyEngine {
             .public_base_url
             .as_deref()
             .map(|b| b.trim_end_matches('/'));
+        let exp = now_unix().saturating_add(self.config.approval_timeout_secs.max(60));
+        let (approve_url, deny_url) = match (base, self.lease_secret.as_ref()) {
+            (Some(b), Some(secret)) => {
+                let app_sig =
+                    sign_approval_callback(secret.as_str(), req_id, "approve_session", exp);
+                let den_sig = sign_approval_callback(secret.as_str(), req_id, "deny", exp);
+                (
+                    Some(format!(
+                        "{b}/api/v1/approvals/{req_id}/callback?decision=approve_session&exp={exp}&sig={app_sig}"
+                    )),
+                    Some(format!(
+                        "{b}/api/v1/approvals/{req_id}/callback?decision=deny&exp={exp}&sig={den_sig}"
+                    )),
+                )
+            }
+            (Some(b), None) => (Some(format!("{b}/ui")), Some(format!("{b}/ui"))),
+            (None, _) => (None, None),
+        };
         dispatch_webhooks(
             &self.config.webhooks,
             WebhookEvent {
@@ -825,8 +868,8 @@ impl PolicyEngine {
                 mode: req.mode.as_str().into(),
                 decision: Some("pending".into()),
                 lease_id: None,
-                approve_url: base.map(|b| format!("{b}/ui")),
-                deny_url: base.map(|b| format!("{b}/ui")),
+                approve_url,
+                deny_url,
             },
         );
 
@@ -941,6 +984,94 @@ async fn prompt_tty(req: &AuthzRequest, action: PolicyAction, ttl_secs: u64) -> 
     .unwrap_or(ApprovalOutcome::Deny)
 }
 
+/// Sign a one-tap webhook approve/deny callback URL using HMAC-SHA256.
+pub fn sign_approval_callback(secret: &str, req_id: &str, decision: &str, exp: u64) -> String {
+    let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC accepts any key size");
+    mac.update(format!("cb1:{req_id}:{decision}:{exp}").as_bytes());
+    b64url_encode(&mac.finalize().into_bytes())
+}
+
+/// Verify a signed one-tap webhook callback URL in constant time.
+pub fn verify_approval_callback(
+    secret: &str,
+    req_id: &str,
+    decision: &str,
+    exp: u64,
+    sig: &str,
+) -> Result<()> {
+    if now_unix() > exp {
+        return Err(OpError::Unauthorized(
+            "approval callback link expired".into(),
+        ));
+    }
+    let expected = sign_approval_callback(secret, req_id, decision, exp);
+    let ok = bool::from(sig.as_bytes().ct_eq(expected.as_bytes()));
+    if !ok {
+        return Err(OpError::Unauthorized(
+            "invalid approval callback signature".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Trigger native macOS Touch ID / Apple Watch / device owner authentication via `LAContext`.
+/// Returns `None` if Touch ID / Swift runtime is unavailable so `ApprovalMode::Native` can fall back.
+async fn prompt_macos_touchid(
+    req: &AuthzRequest,
+    action: PolicyAction,
+    ttl_secs: u64,
+) -> Option<ApprovalOutcome> {
+    #[cfg(target_os = "macos")]
+    {
+        let reason = format!(
+            "1pw-mcp: allow {} ({}) on {}/{}",
+            sanitize_applescript(&req.caller),
+            req.mode.as_str(),
+            sanitize_applescript(req.vault.as_deref().unwrap_or("*")),
+            sanitize_applescript(req.item.as_deref().unwrap_or("*"))
+        );
+        let swift_code = r#"
+import Foundation
+import LocalAuthentication
+let ctx = LAContext()
+var err: NSError?
+let reason = ProcessInfo.processInfo.environment["OP1_TOUCHID_REASON"] ?? "Approve 1pw-mcp secret access"
+guard ctx.canEvaluatePolicy(.deviceOwnerAuthentication, error: &err) else { exit(2) }
+let sema = DispatchSemaphore(value: 0)
+var ok = false
+ctx.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) { success, _ in
+    ok = success
+    sema.signal()
+}
+_ = sema.wait(timeout: .now() + 60)
+exit(ok ? 0 : 1)
+"#;
+        let out = tokio::process::Command::new("swift")
+            .arg("-e")
+            .arg(swift_code)
+            .env("OP1_TOUCHID_REASON", &reason)
+            .output()
+            .await
+            .ok()?;
+        match out.status.code() {
+            Some(0) => {
+                if action == PolicyAction::Session {
+                    Some(ApprovalOutcome::ApproveSession { ttl_secs })
+                } else {
+                    Some(ApprovalOutcome::ApproveOnce)
+                }
+            }
+            Some(2) => None, // Biometrics/policy unavailable -> allow fallback to osascript
+            _ => Some(ApprovalOutcome::Deny),
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (req, action, ttl_secs);
+        None
+    }
+}
+
 async fn prompt_native_dialog(
     req: &AuthzRequest,
     action: PolicyAction,
@@ -948,6 +1079,10 @@ async fn prompt_native_dialog(
 ) -> ApprovalOutcome {
     #[cfg(target_os = "macos")]
     {
+        // Try native Touch ID / Apple Watch first; if unavailable, fall back to osascript dialog.
+        if let Some(outcome) = prompt_macos_touchid(req, action, ttl_secs).await {
+            return outcome;
+        }
         let allow_session = action == PolicyAction::Session;
         let msg = format!(
             "Caller: {}\\nMode: {}\\nVault: {}\\nItem: {}\\nField: {}",

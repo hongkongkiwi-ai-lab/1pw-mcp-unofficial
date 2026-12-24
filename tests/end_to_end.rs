@@ -308,6 +308,7 @@ async fn policy_session_lease_webhooks_ui_and_audit_end_to_end() {
             chat_id: None,
             events: vec!["all".into()],
         }],
+        api_tokens: vec![],
         rules: vec![
             PolicyRule {
                 name: "meta".into(),
@@ -485,4 +486,203 @@ async fn policy_session_lease_webhooks_ui_and_audit_end_to_end() {
     let verified = verify_audit_log(&audit_path).unwrap();
     assert!(verified >= 4);
     let _ = std::fs::remove_file(&audit_path);
+}
+
+#[tokio::test]
+async fn multi_method_auth_and_signed_callback_end_to_end() {
+    use onepw_mcp::audit::AuditLogger;
+    use onepw_mcp::auth::{ApiTokenConfig, sha256_hex};
+    use onepw_mcp::policy::{
+        AccessMode, ApprovalMode, PolicyAction, PolicyConfig, PolicyEngine, PolicyRule,
+        mint_capability_token, sign_approval_callback,
+    };
+
+    let lease_secret = "cb-lease-secret-xyz";
+    let scoped_raw = "op1_tok_scoped_ci_agent_999";
+    let cfg = PolicyConfig {
+        default_action: PolicyAction::Deny,
+        default_lease_ttl_secs: 600,
+        approval_mode: ApprovalMode::Webhook,
+        approval_timeout_secs: 5,
+        public_base_url: Some("http://127.0.0.1:8787".into()),
+        webhooks: vec![],
+        api_tokens: vec![ApiTokenConfig {
+            name: "ci-metadata-only".into(),
+            sha256: Some(sha256_hex(scoped_raw)),
+            token: None,
+            caller: Some("ci-bot".into()),
+            allowed_vaults: vec!["Dev-Agents".into()],
+            allowed_modes: vec![AccessMode::Metadata],
+        }],
+        rules: vec![
+            PolicyRule {
+                name: "meta".into(),
+                vaults: vec!["*".into()],
+                items: vec!["*".into()],
+                fields: vec!["*".into()],
+                modes: vec![AccessMode::Metadata, AccessMode::Admin],
+                action: PolicyAction::Auto,
+                lease_ttl_secs: None,
+            },
+            PolicyRule {
+                name: "dev-session".into(),
+                vaults: vec!["Dev-Agents".into()],
+                items: vec!["*".into()],
+                fields: vec!["*".into()],
+                modes: vec![AccessMode::ReadField],
+                action: PolicyAction::Session,
+                lease_ttl_secs: Some(600),
+            },
+        ],
+    };
+
+    let engine = PolicyEngine::new(cfg, AuditLogger::in_memory(), Some(lease_secret.into()));
+    let sk = SecretKey::generate();
+    let email = "agent@example.com";
+    let password = "correct-horse-battery-staple";
+    let snap = EncryptedSnapshot::create_demo(email, password, &sk, 1_000).unwrap();
+    let auk = AccountUnlockKey::new(email, password, sk);
+    let broker = VaultBroker::with_policy(vec!["Dev-Agents".into()], None, engine);
+    broker
+        .unlock_from_snapshot(&auk, &snap, "test-auth")
+        .await
+        .unwrap();
+
+    let state = AppState::new(broker.clone(), Some("admin-tok".into()))
+        .with_proxy_header(Some("Tailscale-User-Login".into()));
+    let app = build_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}");
+
+    // 1. Scoped SHA-256 token via X-API-Key: allowed for metadata, forbidden for read_field & admin endpoints
+    let vaults_resp = client
+        .get(format!("{base}/api/v1/vaults"))
+        .header("X-API-Key", scoped_raw)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(vaults_resp.status(), 200);
+
+    let field_denied = client
+        .get(format!(
+            "{base}/api/v1/items/GitHub%20Personal%20Access%20Token/fields/credential"
+        ))
+        .header("X-API-Key", scoped_raw)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(field_denied.status(), 403);
+
+    let admin_denied = client
+        .get(format!("{base}/api/v1/approvals"))
+        .header("X-API-Key", scoped_raw)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(admin_denied.status(), 403);
+
+    // 2. Standalone Authorization: Lease <token> without any global API token
+    let (lease_tok, _) = mint_capability_token(
+        lease_secret,
+        "unattended-worker",
+        vec!["Dev-Agents".into()],
+        vec!["*".into()],
+        vec![AccessMode::ReadField],
+        300,
+    )
+    .unwrap();
+    let lease_field: serde_json::Value = client
+        .get(format!(
+            "{base}/api/v1/items/GitHub%20Personal%20Access%20Token/fields/credential"
+        ))
+        .header("Authorization", format!("Lease {lease_tok}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        lease_field["value"],
+        json!("ghp_demo_self_hosted_secret_token_12345")
+    );
+
+    // Lease token cannot access admin endpoints
+    let lease_admin = client
+        .get(format!("{base}/api/v1/audit"))
+        .header("Authorization", format!("Lease {lease_tok}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(lease_admin.status(), 403);
+
+    // 3. Trusted reverse proxy header (Tailscale-User-Login)
+    let proxy_vaults = client
+        .get(format!("{base}/api/v1/vaults"))
+        .header("Tailscale-User-Login", "alice@example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(proxy_vaults.status(), 200);
+
+    // 4. Signed one-tap webhook callback resolves pending approval without Bearer header
+    // Tampered signature rejected
+    let bad_cb = client
+        .get(format!(
+            "{base}/api/v1/approvals/req_fake/callback?decision=approve_session&exp=9999999999&sig=bad"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_cb.status(), 401);
+
+    // Trigger pending approval and resolve via signed callback URL
+    let c2 = client.clone();
+    let b2 = base.clone();
+    let req_task = tokio::spawn(async move {
+        c2.get(format!(
+            "{b2}/api/v1/items/GitHub%20Personal%20Access%20Token/fields/credential"
+        ))
+        .bearer_auth("admin-tok")
+        .send()
+        .await
+        .unwrap()
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    let pending: serde_json::Value = client
+        .get(format!("{base}/api/v1/approvals"))
+        .bearer_auth("admin-tok")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let req_id = pending[0]["req_id"].as_str().unwrap().to_string();
+    let exp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 120;
+    let sig = sign_approval_callback(lease_secret, &req_id, "approve_session", exp);
+    let cb_resp = client
+        .get(format!(
+            "{base}/api/v1/approvals/{req_id}/callback?decision=approve_session&exp={exp}&sig={sig}"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cb_resp.status(), 200);
+
+    let resolved_field: serde_json::Value = req_task.await.unwrap().json().await.unwrap();
+    assert_eq!(
+        resolved_field["value"],
+        json!("ghp_demo_self_hosted_secret_token_12345")
+    );
 }

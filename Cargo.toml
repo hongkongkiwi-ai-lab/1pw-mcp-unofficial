@@ -1,6 +1,6 @@
 [package]
 name = "onepw-mcp"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Unofficial self-hosted 1Password (B5 / 2SKD / SRP-4096) client with CLI, MCP stdio, and MCP HTTP"
 license = "MIT"

@@ -1,4 +1,5 @@
 pub mod audit;
+pub mod auth;
 pub mod broker;
 pub mod crypto;
 pub mod error;

@@ -145,27 +145,51 @@ export OP1_API_TOKEN="$(openssl rand -hex 32)"
 export OP1_LEASE_SECRET="$(openssl rand -hex 32)"
 1pw-mcp policy init --out policy.toml
 1pw-mcp serve --bind 127.0.0.1:8787 --policy policy.toml --audit-log audit.jsonl
+# Or bind over a local Unix Domain Socket (0600 permissions, zero network exposure):
+1pw-mcp serve --socket ~/.local/state/1pw-mcp/broker.sock --policy policy.toml
 # Open http://127.0.0.1:8787/ui for pending approvals, active leases, audit log, and Kill Switch
 ```
 
-Endpoints (all `/api/v1/*` and `/mcp` require `Authorization: Bearer <token>` when `OP1_API_TOKEN` is set):
+#### Server Authentication Methods
 
-| Method & Path | Description |
-| --- | --- |
-| `GET /health` | Liveness check (`{"ok":true,"service":"1pw-mcp"}`) |
-| `GET /ui` | Lightweight Control Plane Web UI (pending approvals, leases, audit log, Kill Switch) |
-| `GET /api/v1/status` | Broker lock state, vault/item counts, TTL remaining |
-| `POST /api/v1/lock` | Kill Switch: immediately lock broker, zeroize keys, and revoke all leases |
-| `GET /api/v1/vaults` | List accessible vaults |
-| `GET /api/v1/items?vault=&q=` | List or search item summaries (no secrets) |
-| `GET /api/v1/items/{id}?vault=&reveal=false` | Fetch item (concealed fields redacted by default) |
-| `GET /api/v1/items/{id}/fields/{field}?vault=` | Fetch a single field value |
-| `GET /api/v1/leases` / `POST /api/v1/leases/revoke` | Inspect or revoke active session leases |
-| `GET /api/v1/approvals` / `POST /api/v1/approvals/{id}/approve` / `deny` | Inspect and approve/deny pending requests |
-| `GET /api/v1/audit?limit=50` | Tail recent hash-chained audit entries (zero secrets) |
-| `POST /mcp` | Streamable HTTP MCP JSON-RPC 2.0 endpoint |
+`1pw-mcp serve` supports five authentication methods (in priority order):
 
-### 6. Unattended Agents (`OP1_LEASE`), CLI Approvals & Audit Verification
+1. **Global Admin Token**: `Authorization: Bearer <token>` or `X-API-Key: <token>` (`OP1_API_TOKEN`, `--token-file`, `--token-cmd`, or `--keychain`).
+2. **Scoped SHA-256 API Tokens** (`[[api_tokens]]` in `policy.toml`): Mint with `1pw-mcp auth hash-token --name ci-bot --vaults Dev-Agents --modes metadata,blind_inject`. Plaintext tokens are never stored on disk; each token is restricted to its configured vaults/modes and cannot call admin endpoints (`/lock`, `/approvals`, `/leases`, `/audit`).
+3. **Standalone Capability Lease**: `Authorization: Lease <token>` or `X-OP1-Lease: <token>` (HMAC-SHA256 signed, scoped by vault/item/mode/expiry, works without a global admin token).
+4. **Trusted Reverse Proxy Header** (opt-in): `--trust-proxy-header Tailscale-User-Login` (or `Cf-Access-Authenticated-User-Email` / mTLS `X-Client-Cert-CN`) when running behind Tailscale Serve, Cloudflare Access, or Caddy/Nginx.
+5. **Local Unix Domain Socket**: `--socket /path/to/broker.sock` (mode `0600`, OS user isolation).
+
+### 6. Flexible Credential Storage & Retrieval (`1pw-mcp auth`)
+
+Credentials (`password`, `secret_key`, `api_token`, `lease_secret`) can be supplied from any combination of sources (highest priority first):
+
+1. **Secret files** (`--password-file`, `--secret-key-file`, `--token-file`, `--lease-secret-file` — ideal for Docker/systemd secrets)
+2. **External command providers** (`--password-cmd`, `--secret-key-cmd`, `--token-cmd`, `--lease-secret-cmd` — e.g. `pass show 1pw/mp`, `sops -d ...`, `vault kv get ...`, `aws secretsmanager ...`)
+3. **Environment variables / CLI flags** (`OP1_PASSWORD`, `OP1_SECRET_KEY`, `OP1_API_TOKEN`, `OP1_LEASE_SECRET`)
+4. **OS Keychain** (`--keychain` / `OP1_KEYCHAIN=1` — macOS Keychain via `security`, Linux Secret Service via `secret-tool`, Windows DPAPI)
+5. **Interactive hidden TTY prompt** (`--prompt` / `OP1_PROMPT=1` — reads from `/dev/tty` with echo disabled)
+
+```bash
+# Store credentials in OS Keychain (prompts interactively with echo disabled)
+1pw-mcp auth store password --email you@example.com
+1pw-mcp auth store secret_key --email you@example.com
+1pw-mcp auth status --email you@example.com
+
+# Generate a scoped SHA-256 [[api_tokens]] entry for policy.toml
+1pw-mcp auth hash-token --name ci-runner --vaults Dev-Agents --modes metadata,blind_inject
+
+# Diagnose OS keychain, Touch ID availability, snapshot permissions, and policy config
+1pw-mcp doctor --email you@example.com --snapshot vault.1pw.json --policy policy.toml
+
+# Print ready-to-use MCP client config for Claude Desktop, Cursor, Claude Code, or T3 Code
+1pw-mcp install-mcp --client claude-desktop --email you@example.com --snapshot /path/to/vault.1pw.json --keychain
+```
+
+### 7. Touch ID, One-Tap Webhook Approvals, Unattended Leases & Audit
+
+- **macOS Touch ID / Apple Watch**: `--approval-mode touchid` uses `LocalAuthentication` (`LAContext`) with automatic fallback to native macOS dialog (`osascript`).
+- **One-Tap Webhook Callbacks**: When `public_base_url` and `OP1_LEASE_SECRET` are set, Slack/Telegram/ntfy/generic webhooks include HMAC-SHA256 signed expiring `/api/v1/approvals/{id}/callback` Approve/Deny URLs.
 
 ```bash
 # Mint a 4-hour scoped capability token for an unattended agent (blind_inject on Dev-Agents only)
