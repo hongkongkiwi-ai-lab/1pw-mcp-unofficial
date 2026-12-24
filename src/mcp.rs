@@ -1,4 +1,5 @@
 use crate::broker::VaultBroker;
+use crate::policy::{AccessMode, AuthzRequest};
 use crate::protocol::b5::DecryptedItem;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -54,10 +55,21 @@ impl JsonRpcResponse {
     }
 }
 
-/// Handle a single MCP JSON-RPC 2.0 request. Returns `None` for notifications (no `id`).
+/// Handle a single MCP JSON-RPC 2.0 request with default caller `"mcp"`.
 pub async fn handle_mcp_request(
     broker: &VaultBroker,
     req: JsonRpcRequest,
+) -> Option<JsonRpcResponse> {
+    handle_mcp_request_with_context(broker, req, "mcp", None).await
+}
+
+/// Handle a single MCP JSON-RPC 2.0 request with caller identity and optional `OP1_LEASE` token.
+/// Returns `None` for notifications (no `id`).
+pub async fn handle_mcp_request_with_context(
+    broker: &VaultBroker,
+    req: JsonRpcRequest,
+    caller: &str,
+    capability_token: Option<&str>,
 ) -> Option<JsonRpcResponse> {
     if req.jsonrpc != "2.0" {
         return Some(JsonRpcResponse::err(
@@ -66,19 +78,16 @@ pub async fn handle_mcp_request(
             "Invalid Request: jsonrpc must be \"2.0\"",
         ));
     }
-
     // Per JSON-RPC 2.0, requests without an `id` are notifications and receive no response.
     req.id.as_ref()?;
-
     let id = req.id.clone();
+
     let resp = match req.method.as_str() {
         "initialize" => JsonRpcResponse::ok(
             id,
             json!({
                 "protocolVersion": "2024-11-05",
-                "capabilities": {
-                    "tools": { "listChanged": false }
-                },
+                "capabilities": { "tools": { "listChanged": false } },
                 "serverInfo": {
                     "name": "1pw-mcp",
                     "version": env!("CARGO_PKG_VERSION")
@@ -97,7 +106,7 @@ pub async fn handle_mcp_request(
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            match dispatch_tool(broker, name, &args).await {
+            match dispatch_tool(broker, name, &args, caller, capability_token).await {
                 Ok(val) => JsonRpcResponse::ok(
                     id,
                     json!({
@@ -111,10 +120,7 @@ pub async fn handle_mcp_request(
                 Err(msg) => JsonRpcResponse::ok(
                     id,
                     json!({
-                        "content": [{
-                            "type": "text",
-                            "text": msg
-                        }],
+                        "content": [{ "type": "text", "text": msg }],
                         "isError": true
                     }),
                 ),
@@ -131,42 +137,19 @@ fn tool_definitions() -> Value {
         {
             "name": "op_status",
             "description": "Check whether the self-hosted 1pw-mcp vault broker is unlocked, vault/item counts, and session TTL.",
-            "annotations": {
-                "readOnlyHint": true,
-                "destructiveHint": false,
-                "idempotentHint": true,
-                "openWorldHint": false
-            },
-            "inputSchema": {
-                "type": "object",
-                "properties": {},
-                "additionalProperties": false
-            }
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
         },
         {
             "name": "op_list_vaults",
             "description": "List accessible decrypted vaults.",
-            "annotations": {
-                "readOnlyHint": true,
-                "destructiveHint": false,
-                "idempotentHint": true,
-                "openWorldHint": false
-            },
-            "inputSchema": {
-                "type": "object",
-                "properties": {},
-                "additionalProperties": false
-            }
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
         },
         {
             "name": "op_list_items",
             "description": "List item summaries (UUID, vault, title, overview) without revealing concealed secrets.",
-            "annotations": {
-                "readOnlyHint": true,
-                "destructiveHint": false,
-                "idempotentHint": true,
-                "openWorldHint": false
-            },
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -178,12 +161,7 @@ fn tool_definitions() -> Value {
         {
             "name": "op_search_items",
             "description": "Search decrypted items by title or overview metadata.",
-            "annotations": {
-                "readOnlyHint": true,
-                "destructiveHint": false,
-                "idempotentHint": true,
-                "openWorldHint": false
-            },
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -197,12 +175,7 @@ fn tool_definitions() -> Value {
         {
             "name": "op_get_item",
             "description": "Get an item by UUID or title. Concealed fields and password history are redacted unless reveal=true.",
-            "annotations": {
-                "readOnlyHint": true,
-                "destructiveHint": false,
-                "idempotentHint": true,
-                "openWorldHint": false
-            },
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -217,12 +190,7 @@ fn tool_definitions() -> Value {
         {
             "name": "op_read_field",
             "description": "Read a specific field value from an item by field id or label (searches top-level fields and sections).",
-            "annotations": {
-                "readOnlyHint": true,
-                "destructiveHint": false,
-                "idempotentHint": true,
-                "openWorldHint": false
-            },
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -235,32 +203,121 @@ fn tool_definitions() -> Value {
             }
         },
         {
-            "name": "op_lock",
-            "description": "Immediately lock the broker and zeroize all keys and decrypted secrets from memory.",
-            "annotations": {
-                "readOnlyHint": false,
-                "destructiveHint": true,
-                "idempotentHint": true,
-                "openWorldHint": false
-            },
+            "name": "op_list_leases",
+            "description": "List active scoped session leases in the broker.",
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+        },
+        {
+            "name": "op_revoke_leases",
+            "description": "Revoke a specific lease by ID, or revoke all active session leases.",
+            "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false },
             "inputSchema": {
                 "type": "object",
-                "properties": {},
+                "properties": {
+                    "id": { "type": "string", "description": "Lease ID to revoke (omit to revoke all leases)" }
+                },
                 "additionalProperties": false
             }
+        },
+        {
+            "name": "op_audit_tail",
+            "description": "Read recent tamper-evident audit log entries (metadata only, never contains secrets).",
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "limit": { "type": "integer", "description": "Maximum number of entries to return (default 20)" }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "op_lock",
+            "description": "Immediately lock the broker, zeroize all keys from memory, and revoke all leases.",
+            "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false },
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
         }
     ])
 }
 
-async fn dispatch_tool(broker: &VaultBroker, name: &str, args: &Value) -> Result<Value, String> {
+#[allow(clippy::too_many_arguments)]
+async fn authorize_tool(
+    broker: &VaultBroker,
+    caller: &str,
+    action: &str,
+    vault: Option<String>,
+    item: Option<String>,
+    field: Option<String>,
+    mode: AccessMode,
+    capability_token: Option<&str>,
+) -> std::result::Result<(), String> {
+    broker
+        .policy()
+        .authorize(AuthzRequest {
+            caller: caller.to_string(),
+            action: action.to_string(),
+            vault,
+            item,
+            field,
+            mode,
+            capability_token: capability_token.map(|s| s.to_string()),
+        })
+        .await
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+async fn dispatch_tool(
+    broker: &VaultBroker,
+    name: &str,
+    args: &Value,
+    caller: &str,
+    capability_token: Option<&str>,
+) -> std::result::Result<Value, String> {
     let vault = args.get("vault").and_then(|v| v.as_str());
     match name {
-        "op_status" => serde_json::to_value(broker.status().await).map_err(|e| e.to_string()),
+        "op_status" => {
+            authorize_tool(
+                broker,
+                caller,
+                "op_status",
+                None,
+                None,
+                None,
+                AccessMode::Metadata,
+                capability_token,
+            )
+            .await?;
+            Ok(serde_json::to_value(broker.status().await).unwrap())
+        }
         "op_list_vaults" => {
+            authorize_tool(
+                broker,
+                caller,
+                "op_list_vaults",
+                None,
+                None,
+                None,
+                AccessMode::Metadata,
+                capability_token,
+            )
+            .await?;
             let vaults = broker.list_vaults().await.map_err(|e| e.to_string())?;
-            serde_json::to_value(vaults).map_err(|e| e.to_string())
+            Ok(serde_json::to_value(vaults).unwrap())
         }
         "op_list_items" => {
+            authorize_tool(
+                broker,
+                caller,
+                "op_list_items",
+                vault.map(str::to_string),
+                None,
+                None,
+                AccessMode::Metadata,
+                capability_token,
+            )
+            .await?;
             let items = broker.list_items(vault).await.map_err(|e| e.to_string())?;
             let summaries: Vec<Value> = items.iter().map(item_summary).collect();
             Ok(Value::Array(summaries))
@@ -270,6 +327,17 @@ async fn dispatch_tool(broker: &VaultBroker, name: &str, args: &Value) -> Result
                 .get("query")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| "missing required argument 'query'".to_string())?;
+            authorize_tool(
+                broker,
+                caller,
+                "op_search_items",
+                vault.map(str::to_string),
+                None,
+                None,
+                AccessMode::Metadata,
+                capability_token,
+            )
+            .await?;
             let items = broker
                 .search_items(query, vault)
                 .await
@@ -290,10 +358,30 @@ async fn dispatch_tool(broker: &VaultBroker, name: &str, args: &Value) -> Result
                 .get_item(item_id, vault)
                 .await
                 .map_err(|e| e.to_string())?;
+            let resolved_vault = broker
+                .vault_name_for_uuid(&item.vault_uuid)
+                .await
+                .or_else(|| vault.map(str::to_string));
+            let mode = if reveal {
+                AccessMode::RawReveal
+            } else {
+                AccessMode::Metadata
+            };
+            authorize_tool(
+                broker,
+                caller,
+                "op_get_item",
+                resolved_vault,
+                Some(item.title.clone()),
+                None,
+                mode,
+                capability_token,
+            )
+            .await?;
             if !reveal {
                 redact_concealed(&mut item.details);
             }
-            serde_json::to_value(item).map_err(|e| e.to_string())
+            Ok(serde_json::to_value(item).unwrap())
         }
         "op_read_field" => {
             let item_id = args
@@ -308,6 +396,21 @@ async fn dispatch_tool(broker: &VaultBroker, name: &str, args: &Value) -> Result
                 .get_item(item_id, vault)
                 .await
                 .map_err(|e| e.to_string())?;
+            let resolved_vault = broker
+                .vault_name_for_uuid(&item.vault_uuid)
+                .await
+                .or_else(|| vault.map(str::to_string));
+            authorize_tool(
+                broker,
+                caller,
+                "op_read_field",
+                resolved_vault,
+                Some(item.title.clone()),
+                Some(field_name.to_string()),
+                AccessMode::ReadField,
+                capability_token,
+            )
+            .await?;
             let val = extract_field(&item, field_name).ok_or_else(|| {
                 format!("field '{field_name}' not found on item '{}'", item.title)
             })?;
@@ -318,8 +421,72 @@ async fn dispatch_tool(broker: &VaultBroker, name: &str, args: &Value) -> Result
                 "value": val
             }))
         }
+        "op_list_leases" => {
+            authorize_tool(
+                broker,
+                caller,
+                "op_list_leases",
+                None,
+                None,
+                None,
+                AccessMode::Admin,
+                capability_token,
+            )
+            .await?;
+            Ok(serde_json::to_value(broker.policy().list_leases().await).unwrap())
+        }
+        "op_revoke_leases" => {
+            authorize_tool(
+                broker,
+                caller,
+                "op_revoke_leases",
+                None,
+                None,
+                None,
+                AccessMode::Admin,
+                capability_token,
+            )
+            .await?;
+            if let Some(id) = args.get("id").and_then(|v| v.as_str()) {
+                let removed = broker.policy().revoke_lease(id).await;
+                Ok(json!({ "revoked": removed, "id": id }))
+            } else {
+                let count = broker.policy().revoke_all_leases().await;
+                Ok(json!({ "revoked_all": count }))
+            }
+        }
+        "op_audit_tail" => {
+            authorize_tool(
+                broker,
+                caller,
+                "op_audit_tail",
+                None,
+                None,
+                None,
+                AccessMode::Admin,
+                capability_token,
+            )
+            .await?;
+            let limit = args
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(20)
+                .min(200) as usize;
+            Ok(serde_json::to_value(broker.policy().audit_tail(limit)).unwrap())
+        }
         "op_lock" => {
-            broker.lock().await;
+            authorize_tool(
+                broker,
+                caller,
+                "op_lock",
+                None,
+                None,
+                None,
+                AccessMode::Admin,
+                capability_token,
+            )
+            .await?;
+            broker.lock_by(caller).await;
             Ok(json!({ "locked": true }))
         }
         other => Err(format!("unknown tool: {other}")),
@@ -337,20 +504,18 @@ pub fn item_summary(it: &DecryptedItem) -> Value {
 }
 
 fn is_concealed_field(field: &Value) -> bool {
-    let type_secret = field.get("type").and_then(|t| t.as_str()).is_some_and(|t| {
-        t.eq_ignore_ascii_case("CONCEALED")
-            || t.eq_ignore_ascii_case("P")
-            || t.eq_ignore_ascii_case("PASSWORD")
-    });
+    let type_secret = field
+        .get("type")
+        .and_then(|t| t.as_str())
+        .is_some_and(|t| t.eq_ignore_ascii_case("CONCEALED") || t.eq_ignore_ascii_case("P"));
     let kind_secret = field
         .get("k")
         .and_then(|k| k.as_str())
-        .is_some_and(|k| k.eq_ignore_ascii_case("CONCEALED") || k.eq_ignore_ascii_case("PASSWORD"));
+        .is_some_and(|k| k.eq_ignore_ascii_case("concealed") || k.eq_ignore_ascii_case("password"));
     let designation_secret = field
         .get("designation")
         .and_then(|d| d.as_str())
         .is_some_and(|d| d.eq_ignore_ascii_case("PASSWORD"));
-
     type_secret || kind_secret || designation_secret
 }
 
@@ -369,13 +534,12 @@ fn redact_field_array(fields: &mut [Value]) {
     }
 }
 
-/// Redact all concealed fields in top-level `details.fields[]`, `details.sections[].fields[]`,
-/// and `details.passwordHistory[]` across both modern `op` and native B5 wire schemas.
+/// Redact all concealed/password fields in top-level `details.fields[]`, `details.sections[].fields[]`,
+/// and `details.passwordHistory[]` across both modern `op` and native B5 item schemas.
 pub fn redact_concealed(details: &mut Value) {
     if let Some(fields) = details.get_mut("fields").and_then(|f| f.as_array_mut()) {
         redact_field_array(fields);
     }
-
     if let Some(sections) = details.get_mut("sections").and_then(|s| s.as_array_mut()) {
         for section in sections.iter_mut() {
             if let Some(fields) = section.get_mut("fields").and_then(|f| f.as_array_mut()) {
@@ -383,7 +547,6 @@ pub fn redact_concealed(details: &mut Value) {
             }
         }
     }
-
     if let Some(history) = details
         .get_mut("passwordHistory")
         .and_then(|h| h.as_array_mut())
@@ -400,7 +563,7 @@ pub fn redact_concealed(details: &mut Value) {
 
 fn match_field_in_slice(fields: &[Value], field_name: &str) -> Option<String> {
     for f in fields {
-        let matched = ["id", "label", "name", "designation", "n", "t"]
+        let matched = ["id", "label", "name", "t", "n", "designation"]
             .iter()
             .any(|key| {
                 f.get(*key)
@@ -427,7 +590,6 @@ pub fn extract_field(item: &DecryptedItem, field_name: &str) -> Option<String> {
     {
         return Some(val);
     }
-
     if let Some(sections) = item.details.get("sections").and_then(|s| s.as_array()) {
         for section in sections {
             if let Some(fields) = section.get("fields").and_then(|f| f.as_array())
@@ -437,12 +599,21 @@ pub fn extract_field(item: &DecryptedItem, field_name: &str) -> Option<String> {
             }
         }
     }
-
     None
 }
 
-/// Resolve an `op://<vault>/<item>/<field>` secret reference against the broker.
+/// Resolve an `op://<vault>/<item>/<field>` secret reference against the broker, enforcing policy.
 pub async fn resolve_op_uri(broker: &VaultBroker, uri: &str) -> Result<String, String> {
+    resolve_op_uri_with_context(broker, uri, "cli-run", AccessMode::BlindInject, None).await
+}
+
+pub async fn resolve_op_uri_with_context(
+    broker: &VaultBroker,
+    uri: &str,
+    caller: &str,
+    mode: AccessMode,
+    capability_token: Option<&str>,
+) -> Result<String, String> {
     let rest = uri
         .strip_prefix("op://")
         .ok_or_else(|| format!("invalid op:// reference: {uri}"))?;
@@ -457,6 +628,21 @@ pub async fn resolve_op_uri(broker: &VaultBroker, uri: &str) -> Result<String, S
         .get_item(item_ref, Some(vault))
         .await
         .map_err(|e| e.to_string())?;
+    let resolved_vault = broker
+        .vault_name_for_uuid(&item.vault_uuid)
+        .await
+        .unwrap_or_else(|| vault.to_string());
+    authorize_tool(
+        broker,
+        caller,
+        "resolve_op_uri",
+        Some(resolved_vault),
+        Some(item.title.clone()),
+        Some(field.to_string()),
+        mode,
+        capability_token,
+    )
+    .await?;
     extract_field(&item, field).ok_or_else(|| {
         format!(
             "field '{field}' not found on item '{}' in vault '{vault}'",
@@ -466,25 +652,30 @@ pub async fn resolve_op_uri(broker: &VaultBroker, uri: &str) -> Result<String, S
 }
 
 /// Run the MCP server over newline-delimited JSON-RPC 2.0 on stdin/stdout.
-pub async fn run_stdio(broker: VaultBroker) -> std::io::Result<()> {
+pub async fn run_stdio(
+    broker: VaultBroker,
+    caller: String,
+    capability_token: Option<String>,
+) -> std::io::Result<()> {
     let stdin = BufReader::new(tokio::io::stdin());
     let mut stdout = tokio::io::stdout();
     let mut lines = stdin.lines();
-
     while let Some(line) = lines.next_line().await? {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
         let resp = match serde_json::from_str::<JsonRpcRequest>(trimmed) {
-            Ok(req) => handle_mcp_request(&broker, req).await,
+            Ok(req) => {
+                handle_mcp_request_with_context(&broker, req, &caller, capability_token.as_deref())
+                    .await
+            }
             Err(e) => Some(JsonRpcResponse::err(
                 None,
                 -32700,
                 format!("Parse error: {e}"),
             )),
         };
-
         if let Some(r) = resp {
             let mut out = serde_json::to_string(&r).unwrap_or_default();
             out.push('\n');

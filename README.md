@@ -28,6 +28,10 @@ Built to eliminate repetitive desktop Touch ID prompts across multi-agent / subs
 | **Vault Allowlist** | `--allow-vaults` / `OP1_ALLOW_VAULTS` restricts decryption strictly to approved vaults |
 | **Default Redaction** | Concealed fields (`CONCEALED`, `P`, `PASSWORD`), nested `sections[].fields[]`, and `passwordHistory[]` are redacted unless `reveal=true` |
 | **Blind Secret Injection** | `1pw-mcp run -- <cmd>` resolves `op://<vault>/<item>/<field>` env vars into the child process and locks the broker before exec |
+| **Tiered Policy & Leases** | `policy.toml` rules (`auto` / `session` / `always` / `deny`) scoped by vault, item, field, and access mode; approve once per session TTL across all subshells & agents |
+| **Approvals & Unattended Mode** | macOS native dialog (`native`), TTY (`prompt`), remote webhook queue (`webhook`), or headless `non-interactive` with HMAC-SHA256 signed `OP1_LEASE` capability tokens |
+| **Outgoing Webhooks & Web UI** | Slack, Telegram, ntfy, and HMAC-signed generic webhooks (`X-OP1-Signature`) + built-in Control Plane UI at `/ui` (approvals, leases, audit log, Kill Switch) |
+| **Tamper-Evident Audit Log** | Append-only `SHA-256` hash-chained JSONL (`OP1_AUDIT_LOG`, `1pw-mcp audit verify`) that never logs secret values |
 | **Network Guardrails** | `serve` binds `127.0.0.1:8787` by default, refuses non-loopback bind without `--token`, and checks Bearer tokens using constant-time `SHA-256` comparison |
 
 ---
@@ -134,25 +138,47 @@ Add `1pw-mcp` to your MCP client configuration:
 }
 ```
 
-### 5. Self-Hosted HTTP REST + Streamable HTTP MCP (`/mcp`)
+### 5. Self-Hosted HTTP REST + Streamable HTTP MCP (`/mcp`) + Control Plane UI (`/ui`)
 
 ```bash
-OP1_API_TOKEN="$(openssl rand -hex 32)" \
-  1pw-mcp serve --bind 127.0.0.1:8787
+export OP1_API_TOKEN="$(openssl rand -hex 32)"
+export OP1_LEASE_SECRET="$(openssl rand -hex 32)"
+1pw-mcp policy init --out policy.toml
+1pw-mcp serve --bind 127.0.0.1:8787 --policy policy.toml --audit-log audit.jsonl
+# Open http://127.0.0.1:8787/ui for pending approvals, active leases, audit log, and Kill Switch
 ```
 
-Endpoints (all except `/health` require `Authorization: Bearer <token>` when `OP1_API_TOKEN` is set):
+Endpoints (all `/api/v1/*` and `/mcp` require `Authorization: Bearer <token>` when `OP1_API_TOKEN` is set):
 
 | Method & Path | Description |
 | --- | --- |
 | `GET /health` | Liveness check (`{"ok":true,"service":"1pw-mcp"}`) |
+| `GET /ui` | Lightweight Control Plane Web UI (pending approvals, leases, audit log, Kill Switch) |
 | `GET /api/v1/status` | Broker lock state, vault/item counts, TTL remaining |
-| `POST /api/v1/lock` | Immediately lock broker and zeroize keys |
+| `POST /api/v1/lock` | Kill Switch: immediately lock broker, zeroize keys, and revoke all leases |
 | `GET /api/v1/vaults` | List accessible vaults |
 | `GET /api/v1/items?vault=&q=` | List or search item summaries (no secrets) |
 | `GET /api/v1/items/{id}?vault=&reveal=false` | Fetch item (concealed fields redacted by default) |
 | `GET /api/v1/items/{id}/fields/{field}?vault=` | Fetch a single field value |
+| `GET /api/v1/leases` / `POST /api/v1/leases/revoke` | Inspect or revoke active session leases |
+| `GET /api/v1/approvals` / `POST /api/v1/approvals/{id}/approve` / `deny` | Inspect and approve/deny pending requests |
+| `GET /api/v1/audit?limit=50` | Tail recent hash-chained audit entries (zero secrets) |
 | `POST /mcp` | Streamable HTTP MCP JSON-RPC 2.0 endpoint |
+
+### 6. Unattended Agents (`OP1_LEASE`), CLI Approvals & Audit Verification
+
+```bash
+# Mint a 4-hour scoped capability token for an unattended agent (blind_inject on Dev-Agents only)
+export OP1_LEASE="$(1pw-mcp lease mint --vault Dev-Agents --mode blind_inject --ttl 14400 --lease-secret "$OP1_LEASE_SECRET" | jq -r .token)"
+
+# Approve or deny a pending request from another terminal
+1pw-mcp approve req_... --ttl 3600
+1pw-mcp deny req_...
+
+# Verify tamper-evident SHA-256 audit log chain
+1pw-mcp audit verify --audit-log audit.jsonl
+1pw-mcp audit tail --audit-log audit.jsonl --limit 20
+```
 
 ---
 
@@ -166,7 +192,10 @@ Endpoints (all except `/health` require `Authorization: Bearer <token>` when `OP
 | `op_search_items` | Yes | Case-insensitive search across item titles and overview values |
 | `op_get_item` | Yes | Get item by UUID or title (`reveal=false` by default) |
 | `op_read_field` | Yes | Read a specific field by id, label, name, or designation (including sections) |
-| `op_lock` | No | Immediately lock broker and zeroize all keys and secrets from memory |
+| `op_list_leases` | Yes | List active scoped session leases in the broker |
+| `op_revoke_leases` | No | Revoke a specific session lease or all active leases |
+| `op_audit_tail` | Yes | Tail recent hash-chained audit entries (metadata only, zero secrets) |
+| `op_lock` | No | Immediately lock broker, zeroize all keys/secrets, and revoke all leases |
 
 ---
 
@@ -203,6 +232,12 @@ To authenticate against a live 1Password B5 server via SRP-4096 and save an encr
 | `OP1_TTL_SECS` | `--ttl-secs` | Auto-lock TTL in seconds (`0` = no expiry, default `3600`) |
 | `OP1_BIND` | `--bind` | Listen address for `serve` (default `127.0.0.1:8787`) |
 | `OP1_API_TOKEN` | `--token` | Bearer token for `serve` (required on non-loopback bind) |
+| `OP1_POLICY` | `--policy` | Path to tiered `policy.toml` file |
+| `OP1_APPROVAL_MODE` | `--approval-mode` | `non-interactive`, `prompt`, `native`, or `webhook` |
+| `OP1_AUDIT_LOG` | `--audit-log` | Path to append-only SHA-256 hash-chained JSONL audit log |
+| `OP1_LEASE` | `--lease` | Signed `OP1_LEASE` capability token for unattended runs |
+| `OP1_LEASE_SECRET` | `--lease-secret` | HMAC-SHA256 secret used to sign/verify `OP1_LEASE` tokens |
+| `OP1_CALLER` | `--caller` | Caller label recorded in audit logs & approval prompts |
 | `RUST_LOG` | — | Tracing log filter (default `info`, logged to `stderr`) |
 
 ---

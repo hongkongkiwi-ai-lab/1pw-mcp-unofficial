@@ -23,8 +23,14 @@ Because this tool handles Master Passwords, Secret Keys, and decrypted vault ite
 - **Network & File Hardening**:
   - `1pw-mcp serve` defaults to `127.0.0.1:8787` and **refuses to bind to non-loopback interfaces** without `--token` / `OP1_API_TOKEN` (unless `--allow-unauthenticated` is explicitly passed).
   - Bearer token verification compares `SHA-256` digests in constant time (`subtle::ConstantTimeEq`) to prevent timing and length side-channels.
-  - Encrypted snapshot files are written with `0o600` permissions on Unix.
+  - Encrypted snapshot files and JSONL audit logs are written with `0o600` permissions on Unix.
   - Credentials can be supplied via `--password-file` / `--secret-key-file` (e.g., Docker/systemd secrets) or environment variables rather than CLI arguments (which appear in `ps`).
+- **Tiered Policy, Session Leases & Approvals**:
+  - `policy.toml` defaults to `default_action = "deny"` (fail-closed) and separates `metadata`, `blind_inject`, `read_field`, `raw_reveal`, and `admin` modes.
+  - `session` rules approve once and mint an in-memory scoped lease (revoked automatically on TTL expiry, `POST /api/v1/leases/revoke`, `op_lock`, or `SIGINT`/`SIGTERM`).
+  - `OP1_LEASE` capability tokens are HMAC-SHA256 signed (`v1.<payload>.<sig>`) and verified in constant time for unattended non-interactive runs.
+  - Outgoing webhooks (Slack, Telegram, ntfy, generic with `X-OP1-Signature`) and the `/ui` Control Plane **never** transmit or render raw secret values.
+  - Append-only JSONL audit logs are `SHA-256` hash-chained (`prev_sha256` -> `entry_sha256`) and verifiable via `1pw-mcp audit verify`.
 
 ## Recommended Deployment Practices
 

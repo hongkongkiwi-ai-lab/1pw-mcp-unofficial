@@ -244,3 +244,245 @@ fn redacts_sections_b5_fields_and_password_history() {
     assert_eq!(details["sections"][0]["fields"][1]["v"], json!("ap-east-1"));
     assert_eq!(details["passwordHistory"][0]["value"], json!("[REDACTED]"));
 }
+
+#[tokio::test]
+async fn policy_session_lease_webhooks_ui_and_audit_end_to_end() {
+    use axum::{Router, body::Bytes, http::HeaderMap, routing::post};
+    use onepw_mcp::audit::{AuditLogger, verify_audit_log};
+    use onepw_mcp::policy::{
+        AccessMode, ApprovalMode, PolicyAction, PolicyConfig, PolicyEngine, PolicyRule,
+        mint_capability_token,
+    };
+    use onepw_mcp::webhook::{WebhookConfig, WebhookKind, sign_webhook_payload};
+    use std::sync::Arc;
+    use tokio::sync::Mutex;
+
+    // 1. Start a local mock webhook receiver to verify outgoing signed webhooks
+    let received: Arc<Mutex<Vec<(String, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let received_clone = received.clone();
+    let webhook_router = Router::new().route(
+        "/hook",
+        post(move |headers: HeaderMap, body: Bytes| {
+            let store = received_clone.clone();
+            async move {
+                let ev = headers
+                    .get("x-op1-event")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                let sig = headers
+                    .get("x-op1-signature")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                let txt = String::from_utf8_lossy(&body).to_string();
+                store.lock().await.push((ev, sig, txt));
+                "ok"
+            }
+        }),
+    );
+    let hook_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hook_addr = hook_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(hook_listener, webhook_router).await.unwrap();
+    });
+
+    // 2. Configure strict policy + hash-chained JSONL audit log + outgoing webhook
+    let audit_path =
+        std::env::temp_dir().join(format!("1pw-e2e-audit-{}.jsonl", uuid::Uuid::new_v4()));
+    let audit = AuditLogger::open(&audit_path).unwrap();
+    let hook_secret = "webhook-hmac-secret";
+    let lease_secret = "lease-signing-secret";
+    let cfg = PolicyConfig {
+        default_action: PolicyAction::Deny,
+        default_lease_ttl_secs: 600,
+        approval_mode: ApprovalMode::Webhook,
+        approval_timeout_secs: 5,
+        public_base_url: Some("http://127.0.0.1:8787".into()),
+        webhooks: vec![WebhookConfig {
+            name: "test-hook".into(),
+            kind: WebhookKind::Generic,
+            url: format!("http://{hook_addr}/hook"),
+            signing_secret: Some(hook_secret.into()),
+            auth_header: None,
+            chat_id: None,
+            events: vec!["all".into()],
+        }],
+        rules: vec![
+            PolicyRule {
+                name: "meta".into(),
+                vaults: vec!["*".into()],
+                items: vec!["*".into()],
+                fields: vec!["*".into()],
+                modes: vec![AccessMode::Metadata, AccessMode::Admin],
+                action: PolicyAction::Auto,
+                lease_ttl_secs: None,
+            },
+            PolicyRule {
+                name: "dev-session".into(),
+                vaults: vec!["Dev-Agents".into()],
+                items: vec!["*".into()],
+                fields: vec!["*".into()],
+                modes: vec![AccessMode::ReadField],
+                action: PolicyAction::Session,
+                lease_ttl_secs: Some(600),
+            },
+        ],
+    };
+
+    let engine = PolicyEngine::new(cfg, audit, Some(lease_secret.into()));
+    let sk = SecretKey::generate();
+    let email = "agent@example.com";
+    let password = "correct-horse-battery-staple";
+    let snap = EncryptedSnapshot::create_demo(email, password, &sk, 1_000).unwrap();
+    let auk = AccountUnlockKey::new(email, password, sk);
+    let broker = VaultBroker::with_policy(vec!["Dev-Agents".into()], None, engine);
+    broker
+        .unlock_from_snapshot(&auk, &snap, "test-policy")
+        .await
+        .unwrap();
+
+    let state = AppState::new(broker.clone(), Some("api-tok".into()));
+    let app = build_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}");
+
+    // Control plane UI is served
+    let ui_resp = client.get(format!("{base}/ui")).send().await.unwrap();
+    assert_eq!(ui_resp.status(), 200);
+    assert!(
+        ui_resp
+            .text()
+            .await
+            .unwrap()
+            .contains("1pw-mcp Control Plane")
+    );
+
+    // Raw reveal is denied by default_action = Deny
+    let denied = client
+        .get(format!(
+            "{base}/api/v1/items/GitHub%20Personal%20Access%20Token?reveal=true"
+        ))
+        .bearer_auth("api-tok")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), 403);
+
+    // Trigger session-gated read_field in background -> approve via /api/v1/approvals/{id}/approve
+    let c2 = client.clone();
+    let b2 = base.clone();
+    let req_task = tokio::spawn(async move {
+        c2.get(format!(
+            "{b2}/api/v1/items/GitHub%20Personal%20Access%20Token/fields/credential"
+        ))
+        .bearer_auth("api-tok")
+        .header("X-OP1-Caller", "claude-agent")
+        .send()
+        .await
+        .unwrap()
+    });
+
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    let pending: serde_json::Value = client
+        .get(format!("{base}/api/v1/approvals"))
+        .bearer_auth("api-tok")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let req_id = pending[0]["req_id"].as_str().unwrap().to_string();
+
+    let approve_resp = client
+        .post(format!("{base}/api/v1/approvals/{req_id}/approve"))
+        .bearer_auth("api-tok")
+        .json(&json!({ "session": true, "ttl_secs": 600 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(approve_resp.status(), 200);
+
+    let first_field: serde_json::Value = req_task.await.unwrap().json().await.unwrap();
+    assert_eq!(
+        first_field["value"],
+        json!("ghp_demo_self_hosted_secret_token_12345")
+    );
+
+    // Second request succeeds immediately via session lease (zero approval prompt!)
+    let second_field: serde_json::Value = client
+        .get(format!(
+            "{base}/api/v1/items/GitHub%20Personal%20Access%20Token/fields/credential"
+        ))
+        .bearer_auth("api-tok")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        second_field["value"],
+        json!("ghp_demo_self_hosted_secret_token_12345")
+    );
+
+    // Revoke all leases, then verify signed X-OP1-Lease capability token still grants unattended access
+    let rev = client
+        .post(format!("{base}/api/v1/leases/revoke"))
+        .bearer_auth("api-tok")
+        .json(&json!({ "all": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rev.status(), 200);
+
+    let (cap_tok, _) = mint_capability_token(
+        lease_secret,
+        "ci-agent",
+        vec!["Dev-Agents".into()],
+        vec!["*".into()],
+        vec![AccessMode::ReadField],
+        300,
+    )
+    .unwrap();
+    let cap_field: serde_json::Value = client
+        .get(format!(
+            "{base}/api/v1/items/GitHub%20Personal%20Access%20Token/fields/credential"
+        ))
+        .bearer_auth("api-tok")
+        .header("X-OP1-Lease", &cap_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        cap_field["value"],
+        json!("ghp_demo_self_hosted_secret_token_12345")
+    );
+
+    // Verify outgoing webhooks were delivered, HMAC-signed, and NEVER contained the raw secret!
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    let hooks = received.lock().await;
+    assert!(!hooks.is_empty(), "expected outgoing webhooks");
+    for (_ev, sig, body) in hooks.iter() {
+        assert_eq!(sig, &sign_webhook_payload(hook_secret, body.as_bytes()));
+        assert!(
+            !body.contains("ghp_demo_self_hosted_secret_token_12345"),
+            "webhook leaked secret value!"
+        );
+    }
+
+    // Verify tamper-evident hash-chained JSONL audit log
+    let verified = verify_audit_log(&audit_path).unwrap();
+    assert!(verified >= 4);
+    let _ = std::fs::remove_file(&audit_path);
+}

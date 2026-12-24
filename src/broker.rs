@@ -1,6 +1,7 @@
 use crate::crypto::auk::AccountUnlockKey;
 use crate::crypto::keyset::Keyring;
 use crate::error::{OpError, Result};
+use crate::policy::PolicyEngine;
 use crate::protocol::b5::{B5Client, DecryptedItem, DecryptedVault, decrypt_item, decrypt_vault};
 use crate::store::EncryptedSnapshot;
 use serde::Serialize;
@@ -70,17 +71,35 @@ pub struct VaultBroker {
     allowed_vaults: Arc<HashSet<String>>,
     allowed_vaults_lower: Arc<HashSet<String>>,
     session_ttl: Option<Duration>,
+    policy: PolicyEngine,
 }
 
 impl VaultBroker {
     pub fn new(allowed_vaults: Vec<String>, session_ttl: Option<Duration>) -> Self {
+        Self::with_policy(
+            allowed_vaults,
+            session_ttl,
+            PolicyEngine::permissive_default(),
+        )
+    }
+
+    pub fn with_policy(
+        allowed_vaults: Vec<String>,
+        session_ttl: Option<Duration>,
+        policy: PolicyEngine,
+    ) -> Self {
         let lower: HashSet<String> = allowed_vaults.iter().map(|v| v.to_lowercase()).collect();
         Self {
             inner: Arc::new(RwLock::new(None)),
             allowed_vaults: Arc::new(allowed_vaults.into_iter().collect()),
             allowed_vaults_lower: Arc::new(lower),
             session_ttl,
+            policy,
         }
+    }
+
+    pub fn policy(&self) -> &PolicyEngine {
+        &self.policy
     }
 
     pub async fn unlock_from_snapshot(
@@ -167,8 +186,22 @@ impl VaultBroker {
     }
 
     pub async fn lock(&self) {
+        self.lock_by("system").await;
+    }
+
+    pub async fn lock_by(&self, caller: &str) {
         let mut guard = self.inner.write().await;
         *guard = None;
+        drop(guard);
+        self.policy.on_broker_lock(caller).await;
+    }
+
+    /// Resolve a vault UUID to its human-readable vault name (for policy rule matching & audit logs).
+    pub async fn vault_name_for_uuid(&self, vault_uuid: &str) -> Option<String> {
+        let guard = self.inner.read().await;
+        guard
+            .as_ref()
+            .and_then(|st| st.vaults.get(vault_uuid).map(|v| v.name.clone()))
     }
 
     pub async fn status(&self) -> BrokerStatus {
