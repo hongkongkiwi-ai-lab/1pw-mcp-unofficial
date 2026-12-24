@@ -1,3 +1,4 @@
+pub mod accounts;
 pub mod audit;
 pub mod auth;
 pub mod broker;
@@ -15,4 +16,5 @@ pub mod store;
 pub mod tray;
 pub mod ui;
 pub mod webhook;
-pub use error::{OpError, Result};
+
+pub use error::{OpError, OpError as PmError, Result};

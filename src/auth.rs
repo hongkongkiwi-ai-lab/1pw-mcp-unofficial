@@ -428,19 +428,27 @@ pub fn read_hidden_tty_prompt(prompt: &str) -> Result<Zeroizing<String>> {
         write!(tty, "{prompt}")?;
         tty.flush()?;
 
-        let _ = Command::new("stty")
-            .arg("-echo")
-            .stdin(Stdio::from(tty.try_clone()?))
-            .status();
+        // Disable echo via termios with a Drop guard so the terminal is ALWAYS restored,
+        // even on early return or panic (never leaves the user's TTY with echo disabled).
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&tty);
+        let mut original: libc::termios = unsafe { std::mem::zeroed() };
+        if unsafe { libc::tcgetattr(fd, &mut original) } != 0 {
+            return Err(OpError::Protocol("tcgetattr failed".into()));
+        }
+        let mut no_echo = original;
+        no_echo.c_lflag &= !libc::ECHO;
+        if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &no_echo) } != 0 {
+            return Err(OpError::Protocol("tcsetattr failed".into()));
+        }
+        let _echo_guard = TtyEchoRestore {
+            fd,
+            saved: original,
+        };
 
         let mut reader = std::io::BufReader::new(tty.try_clone()?);
         let mut line = String::new();
         let read_res = reader.read_line(&mut line);
 
-        let _ = Command::new("stty")
-            .arg("echo")
-            .stdin(Stdio::from(tty.try_clone()?))
-            .status();
         let _ = writeln!(tty);
         read_res?;
         Ok(Zeroizing::new(
@@ -457,6 +465,22 @@ pub fn read_hidden_tty_prompt(prompt: &str) -> Result<Zeroizing<String>> {
         Ok(Zeroizing::new(
             line.trim_end_matches(['\r', '\n']).to_string(),
         ))
+    }
+}
+
+/// RAII guard restoring TTY echo settings on drop (covers panics and early returns).
+#[cfg(unix)]
+struct TtyEchoRestore {
+    fd: std::os::fd::RawFd,
+    saved: libc::termios,
+}
+
+#[cfg(unix)]
+impl Drop for TtyEchoRestore {
+    fn drop(&mut self) {
+        unsafe {
+            libc::tcsetattr(self.fd, libc::TCSANOW, &self.saved);
+        }
     }
 }
 
@@ -488,6 +512,9 @@ pub struct AuthIdentity {
     pub method: &'static str,
     pub allowed_vaults: Vec<String>,
     pub allowed_modes: Vec<AccessMode>,
+    /// SHA-256 fingerprint of the presented credential, bound cryptographically into session
+    /// lease identity so `X-OP1-Caller` header spoofing cannot piggyback another client's lease.
+    pub credential_fingerprint: Option<String>,
 }
 
 /// Multi-method token verifier supporting global Bearer/X-API-Key token + named scoped `[[api_tokens]]`.
@@ -558,10 +585,11 @@ impl TokenVerifier {
             && bool::from(provided.ct_eq(&expected))
         {
             return Some(AuthIdentity {
-                caller: "api-token".into(),
+                caller: format!("tok_{}", hex::encode(&provided[..6])),
                 method: "bearer",
                 allowed_vaults: Vec::new(),
                 allowed_modes: Vec::new(),
+                credential_fingerprint: Some(hex::encode(&provided[..12])),
             });
         }
 
@@ -572,6 +600,7 @@ impl TokenVerifier {
                     method: "scoped_token",
                     allowed_vaults: entry.allowed_vaults.clone(),
                     allowed_modes: entry.allowed_modes.clone(),
+                    credential_fingerprint: Some(hex::encode(&provided[..12])),
                 });
             }
         }

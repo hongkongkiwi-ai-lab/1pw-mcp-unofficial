@@ -51,6 +51,10 @@ pub struct DecryptedVault {
     pub vault_type: String,
     pub name: String,
     pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -61,6 +65,10 @@ pub struct DecryptedItem {
     pub title: String,
     pub overview: Value,
     pub details: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -117,7 +125,7 @@ impl B5Client {
         Self {
             base_url,
             http: Client::builder()
-                .user_agent("1pw-mcp/0.3.1")
+                .user_agent("password-manager-mcp/0.4.0")
                 .min_tls_version(reqwest::tls::Version::TLS_1_2)
                 .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(Duration::from_secs(10))
@@ -291,6 +299,8 @@ pub fn decrypt_vault(keyring: &mut Keyring, vault: &VaultInfo) -> Result<Decrypt
         vault_type: vault.vault_type.clone(),
         name: attrs.name,
         description: attrs.desc,
+        account: None,
+        provider: Some("1password".to_string()),
     })
 }
 
@@ -314,6 +324,8 @@ pub fn decrypt_item(keyring: &Keyring, item: &EncryptedItem) -> Result<Decrypted
         title,
         overview,
         details,
+        account: None,
+        provider: Some("1password".to_string()),
     })
 }
 

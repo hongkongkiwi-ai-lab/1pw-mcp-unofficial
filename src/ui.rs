@@ -7,7 +7,7 @@ pub const UI_HTML_TEMPLATE: &str = r#"<!doctype html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>1pw-mcp Control Plane</title>
+<title>password-manager-mcp Control Plane</title>
 <style>
   :root { color-scheme: dark; --bg:#0d1117; --card:#161b22; --border:#30363d; --text:#e6edf3; --muted:#8b949e; --green:#238636; --red:#da3633; --blue:#1f6feb; --amber:#d29922; }
   * { box-sizing: border-box; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
@@ -35,7 +35,7 @@ pub const UI_HTML_TEMPLATE: &str = r#"<!doctype html>
 </head>
 <body>
   <h1>
-    <span>1pw-mcp Control Plane</span>
+    <span>password-manager-mcp Control Plane</span>
     <span class="row">
       <button id="refreshBtn">Refresh</button>
       <button id="lockBtn" class="danger">Kill Switch (Lock Now)</button>

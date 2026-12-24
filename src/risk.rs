@@ -281,8 +281,15 @@ pub fn assess_deterministic(ctx: &RiskContext<'_>) -> RiskAssessment {
         score -= 20;
         reasons.push(format!("non-secret field '{}'", ctx.field.unwrap_or("")));
     } else if matches!(field_l.as_str(), "otp" | "totp" | "one-time password") {
-        score += 10;
-        reasons.push("live TOTP code".into());
+        // Live 6-digit TOTP code (`op_get_otp` / `pm_get_otp`) is lower risk, whereas raw TOTP seed
+        // access via `read_field` / `raw_reveal` / `blind_inject` exposes permanent MFA material.
+        if ctx.action.contains("get_otp") {
+            score += 10;
+            reasons.push("live TOTP code".into());
+        } else {
+            score += 35;
+            reasons.push("raw TOTP seed exposure".into());
+        }
     }
 
     // 4. Caller anomaly signals
@@ -356,40 +363,6 @@ struct FastModelJson {
     reason: String,
 }
 
-/// Validate fast-model endpoint URL against non-HTTP(S) schemes and cloud metadata SSRF targets.
-fn is_safe_model_url(url: &str) -> bool {
-    let lower = url.trim().to_ascii_lowercase();
-    if !(lower.starts_with("https://") || lower.starts_with("http://")) {
-        return false;
-    }
-    let host_port = lower
-        .strip_prefix("https://")
-        .or_else(|| lower.strip_prefix("http://"))
-        .unwrap_or("")
-        .split('/')
-        .next()
-        .unwrap_or("");
-    let host = if host_port.starts_with('[') {
-        host_port
-            .split(']')
-            .next()
-            .unwrap_or("")
-            .trim_start_matches('[')
-    } else {
-        host_port.split(':').next().unwrap_or("")
-    };
-    !matches!(
-        host,
-        "" | "0.0.0.0"
-            | "169.254.169.254"
-            | "169.254.170.2"
-            | "metadata.google.internal"
-            | "metadata"
-            | "fd00:ec2::254"
-    ) && !host.starts_with("169.254.")
-        && !host.starts_with("::ffff:169.254.")
-}
-
 async fn query_fast_model(
     url: &str,
     model: &str,
@@ -397,11 +370,9 @@ async fn query_fast_model(
     timeout_ms: u64,
     ctx: &RiskContext<'_>,
 ) -> std::result::Result<(u8, String), String> {
-    if !is_safe_model_url(url) {
-        return Err(format!("blocked unsafe risk model URL '{url}'"));
-    }
+    crate::webhook::resolve_and_validate_url(url, true).await?;
     let client = reqwest::Client::builder()
-        .user_agent("1pw-mcp-risk/0.3.0")
+        .user_agent("password-manager-mcp-risk/0.4.0")
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_millis(timeout_ms.min(5000)))
         .timeout(Duration::from_millis(timeout_ms.clamp(200, 10_000)))

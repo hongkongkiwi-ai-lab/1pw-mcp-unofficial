@@ -103,7 +103,7 @@ pub async fn handle_mcp_request_with_auth(
                 "protocolVersion": "2024-11-05",
                 "capabilities": { "tools": { "listChanged": false } },
                 "serverInfo": {
-                    "name": "1pw-mcp",
+                    "name": "password-manager-mcp",
                     "version": env!("CARGO_PKG_VERSION")
                 }
             }),
@@ -149,8 +149,78 @@ pub async fn handle_mcp_request_with_auth(
 fn tool_definitions() -> Value {
     json!([
         {
+            "name": "pm_list_accounts",
+            "description": "List all configured/unlocked password manager accounts across 1Password and Bitwarden (official cloud or self-hosted).",
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+        },
+        {
+            "name": "pm_generate_password",
+            "description": "Generate a cryptographically strong password or numeric PIN without touching any vault secret.",
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "length": { "type": "integer", "description": "Password length (default 24, range 8-256)" },
+                    "uppercase": { "type": "boolean", "description": "Include A-Z (default true)" },
+                    "lowercase": { "type": "boolean", "description": "Include a-z (default true)" },
+                    "digits": { "type": "boolean", "description": "Include 0-9 (default true)" },
+                    "symbols": { "type": "boolean", "description": "Include symbols (default true)" },
+                    "pin": { "type": "boolean", "description": "Generate a numeric PIN instead of a password (default false)" }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "pm_check_policy",
+            "description": "Dry-run evaluate whether a secret access would be allowed, escalated, or denied by policy rules and risk guardrails (no side effects).",
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "vault": { "type": "string", "description": "Vault name or UUID" },
+                    "item": { "type": "string", "description": "Item title or UUID" },
+                    "field": { "type": "string", "description": "Field name" },
+                    "mode": { "type": "string", "description": "Access mode: metadata, blind_inject, read_field, raw_reveal, write, admin" },
+                    "category": { "type": "string", "description": "Optional category UUID or alias" }
+                },
+                "required": ["mode"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "pm_http_request",
+            "description": "Blind HTTP proxy: executes an HTTP(S) request injecting {{op://...}} / {{pm://...}} / {{bw://...}} secret references into headers or body while enforcing proxy_allowed_hosts and SSRF DNS checks, and redacting any secret values from the response.",
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "method": { "type": "string", "description": "HTTP method (GET, POST, PUT, PATCH, DELETE)" },
+                    "url": { "type": "string", "description": "Target URL (must match proxy_allowed_hosts in policy.toml)" },
+                    "headers": { "type": "object", "description": "Request headers (values may contain {{op://...}} / {{pm://...}} / {{bw://...}})" },
+                    "body": { "type": "string", "description": "Optional request body (may contain secret references)" }
+                },
+                "required": ["method", "url"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "pm_write_env_file",
+            "description": "Atomically materialize a .env file (mode 0600) by resolving op://, pm://, or bw:// references under BlindInject policy without returning secret values to the LLM.",
+            "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Destination .env file path" },
+                    "entries": { "type": "object", "description": "Map of ENV_VAR -> value or op:// / pm:// / bw:// URI" }
+                },
+                "required": ["path", "entries"],
+                "additionalProperties": false
+            }
+        },
+        {
             "name": "op_status",
-            "description": "Check whether the self-hosted 1pw-mcp vault broker is unlocked, vault/item counts, and session TTL.",
+            "description": "Check whether the self-hosted password-manager-mcp vault broker is unlocked, vault/item counts, and session TTL.",
             "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
         },
@@ -440,7 +510,253 @@ async fn dispatch_tool(
     let category = args.get("category").and_then(|v| v.as_str());
     let tag = args.get("tag").and_then(|v| v.as_str());
     match name {
-        "op_status" => {
+        "pm_list_accounts" => {
+            authorize_tool(
+                broker,
+                caller,
+                "pm_list_accounts",
+                None,
+                None,
+                None,
+                None,
+                vec![],
+                AccessMode::Metadata,
+                capability_token,
+                auth_id,
+            )
+            .await?;
+            Ok(serde_json::to_value(broker.list_accounts().await).unwrap())
+        }
+        "pm_generate_password" => {
+            let pin = args.get("pin").and_then(|v| v.as_bool()).unwrap_or(false);
+            let length = args
+                .get("length")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(if pin { 6 } else { 24 }) as usize;
+            let secret = if pin {
+                crate::broker::generate_pin(length)
+            } else {
+                crate::broker::generate_password(
+                    length,
+                    args.get("uppercase")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true),
+                    args.get("lowercase")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true),
+                    args.get("digits").and_then(|v| v.as_bool()).unwrap_or(true),
+                    args.get("symbols")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true),
+                )
+            };
+            Ok(json!({ "value": secret, "length": secret.len(), "pin": pin }))
+        }
+        "pm_check_policy" => {
+            let mode_str = args
+                .get("mode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("metadata");
+            let mode = AccessMode::parse_mode(mode_str).map_err(|e| e.to_string())?;
+            let risk_ctx = crate::risk::RiskContext {
+                caller,
+                action: "pm_check_policy",
+                mode,
+                vault,
+                item: args.get("item").and_then(|v| v.as_str()),
+                category,
+                tags: &[],
+                field: args.get("field").and_then(|v| v.as_str()),
+            };
+            let risk = crate::risk::assess_deterministic(&risk_ctx);
+            let policy_cfg = broker.policy().config();
+            let (mut action, mut reason) = (
+                policy_cfg.default_action,
+                Some("default_action".to_string()),
+            );
+            for rule in &policy_cfg.rules {
+                if !rule.modes.is_empty() && !rule.modes.contains(&mode) {
+                    continue;
+                }
+                if !rule.vaults.is_empty()
+                    && !vault.is_some_and(|v| rule.vaults.iter().any(|p| glob_match_ci(p, v)))
+                {
+                    continue;
+                }
+                action = rule.action;
+                reason = Some(format!("matched rule '{}'", rule.name));
+                break;
+            }
+            let (final_action, guardrail_reason) =
+                crate::risk::apply_guardrails(&policy_cfg.risk, mode, action, &risk);
+            Ok(json!({
+                "mode": mode.as_str(),
+                "base_action": format!("{:?}", action),
+                "effective_action": format!("{:?}", final_action),
+                "reason": guardrail_reason.or(reason),
+                "risk": {
+                    "score": risk.score,
+                    "level": risk.level.as_str(),
+                    "reasons": risk.reasons,
+                }
+            }))
+        }
+        "pm_http_request" => {
+            let method = args
+                .get("method")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "missing required argument 'method'".to_string())?
+                .to_ascii_uppercase();
+            let url = args
+                .get("url")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "missing required argument 'url'".to_string())?;
+            let (host, _port) = crate::webhook::resolve_and_validate_url(url, false)
+                .await
+                .map_err(|e| format!("URL blocked: {e}"))?;
+            let allowed_hosts = &broker.policy().config().proxy_allowed_hosts;
+            if allowed_hosts.is_empty()
+                || !allowed_hosts.iter().any(|pat| glob_match_ci(pat, &host))
+            {
+                return Err(format!(
+                    "host '{host}' is not permitted by proxy_allowed_hosts in policy.toml"
+                ));
+            }
+            let mut secrets: Vec<String> = Vec::new();
+            let mut resolved_headers = Vec::new();
+            if let Some(hdrs) = args.get("headers").and_then(|v| v.as_object()) {
+                for (k, v) in hdrs {
+                    let raw = v.as_str().unwrap_or_default();
+                    let val = resolve_template_refs(
+                        broker,
+                        raw,
+                        caller,
+                        capability_token,
+                        auth_id,
+                        &mut secrets,
+                    )
+                    .await?;
+                    resolved_headers.push((k.clone(), val));
+                }
+            }
+            let resolved_body = match args.get("body").and_then(|v| v.as_str()) {
+                Some(b) => Some(
+                    resolve_template_refs(
+                        broker,
+                        b,
+                        caller,
+                        capability_token,
+                        auth_id,
+                        &mut secrets,
+                    )
+                    .await?,
+                ),
+                None => None,
+            };
+            let client = reqwest::Client::builder()
+                .user_agent("password-manager-mcp/0.4.0")
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(std::time::Duration::from_secs(15))
+                .build()
+                .map_err(|e| format!("http client error: {e}"))?;
+            let req_method = reqwest::Method::from_bytes(method.as_bytes())
+                .map_err(|_| format!("invalid HTTP method: {method}"))?;
+            let mut req = client.request(req_method, url);
+            for (k, v) in resolved_headers {
+                req = req.header(k, v);
+            }
+            if let Some(b) = resolved_body {
+                req = req.body(b);
+            }
+            let resp = req
+                .send()
+                .await
+                .map_err(|e| format!("request failed: {e}"))?;
+            let status = resp.status().as_u16();
+            let mut text = resp.text().await.unwrap_or_default();
+            for s in &secrets {
+                if s.len() >= 4 {
+                    text = text.replace(s, "[REDACTED]");
+                }
+            }
+            if text.len() > 16384 {
+                text.truncate(16384);
+                text.push_str("...[truncated]");
+            }
+            Ok(json!({ "status": status, "host": host, "body": text }))
+        }
+        "pm_write_env_file" => {
+            let path_str = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "missing required argument 'path'".to_string())?;
+            let entries = args
+                .get("entries")
+                .and_then(|v| v.as_object())
+                .ok_or_else(|| "missing required argument 'entries'".to_string())?;
+            let mut out = String::new();
+            let mut count = 0usize;
+            for (k, v) in entries {
+                if k.is_empty()
+                    || !k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    || k.contains('\n')
+                {
+                    return Err(format!("invalid env var name: '{k}'"));
+                }
+                let raw = v.as_str().unwrap_or_default();
+                let resolved = if raw.starts_with("op://")
+                    || raw.starts_with("pm://")
+                    || raw.starts_with("bw://")
+                {
+                    resolve_op_uri_with_auth(
+                        broker,
+                        raw,
+                        caller,
+                        AccessMode::BlindInject,
+                        capability_token,
+                        auth_id,
+                    )
+                    .await?
+                } else {
+                    raw.to_string()
+                };
+                if resolved.contains('\n') || resolved.contains('\r') {
+                    return Err(format!("value for '{k}' contains newline"));
+                }
+                out.push_str(&format!("{k}={resolved}\n"));
+                count += 1;
+            }
+            let dest = std::path::Path::new(path_str);
+            let tmp = dest.with_file_name(format!(
+                ".{}.tmp-{}",
+                dest.file_name().and_then(|n| n.to_str()).unwrap_or("env"),
+                uuid::Uuid::new_v4()
+            ));
+            #[cfg(unix)]
+            {
+                use std::io::Write;
+                use std::os::unix::fs::OpenOptionsExt;
+                let mut f = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&tmp)
+                    .map_err(|e| format!("failed to open temp file: {e}"))?;
+                f.write_all(out.as_bytes())
+                    .map_err(|e| format!("failed to write env file: {e}"))?;
+                f.sync_all()
+                    .map_err(|e| format!("failed to sync env file: {e}"))?;
+            }
+            #[cfg(not(unix))]
+            std::fs::write(&tmp, out.as_bytes())
+                .map_err(|e| format!("failed to write env file: {e}"))?;
+            std::fs::rename(&tmp, dest).map_err(|e| {
+                let _ = std::fs::remove_file(&tmp);
+                format!("failed to move env file into place: {e}")
+            })?;
+            Ok(json!({ "written": true, "path": path_str, "entries": count, "mode": "0600" }))
+        }
+        "op_status" | "pm_status" => {
             authorize_tool(
                 broker,
                 caller,
@@ -457,7 +773,7 @@ async fn dispatch_tool(
             .await?;
             Ok(serde_json::to_value(broker.status().await).unwrap())
         }
-        "op_list_vaults" => {
+        "op_list_vaults" | "pm_list_vaults" => {
             authorize_tool(
                 broker,
                 caller,
@@ -481,7 +797,7 @@ async fn dispatch_tool(
                 .collect();
             Ok(serde_json::to_value(vaults).unwrap())
         }
-        "op_list_items" => {
+        "op_list_items" | "pm_list_items" => {
             authorize_tool(
                 broker,
                 caller,
@@ -512,7 +828,7 @@ async fn dispatch_tool(
             }
             Ok(Value::Array(summaries))
         }
-        "op_search_items" => {
+        "op_search_items" | "pm_search_items" => {
             let query = args
                 .get("query")
                 .and_then(|v| v.as_str())
@@ -930,7 +1246,7 @@ async fn dispatch_tool(
                 "field": field_name,
             }))
         }
-        "op_lock" => {
+        "op_lock" | "pm_lock" => {
             authorize_tool(
                 broker,
                 caller,
@@ -953,13 +1269,22 @@ async fn dispatch_tool(
 }
 
 pub fn item_summary(it: &DecryptedItem) -> Value {
-    json!({
+    let mut obj = json!({
         "uuid": it.uuid,
         "vaultUuid": it.vault_uuid,
         "categoryUuid": it.category_uuid,
         "title": it.title,
         "overview": it.overview,
-    })
+    });
+    if let Some(m) = obj.as_object_mut() {
+        if let Some(ref acct) = it.account {
+            m.insert("account".into(), json!(acct));
+        }
+        if let Some(ref prov) = it.provider {
+            m.insert("provider".into(), json!(prov));
+        }
+    }
+    obj
 }
 
 pub fn extract_note(item: &DecryptedItem) -> Option<String> {
@@ -1118,6 +1443,48 @@ pub async fn resolve_op_uri_with_context(
     resolve_op_uri_with_auth(broker, uri, caller, mode, capability_token, None).await
 }
 
+async fn resolve_template_refs(
+    broker: &VaultBroker,
+    input: &str,
+    caller: &str,
+    capability_token: Option<&str>,
+    auth_id: Option<&AuthIdentity>,
+    collected_secrets: &mut Vec<String>,
+) -> std::result::Result<String, String> {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find("{{") {
+        out.push_str(&rest[..start]);
+        let after_open = &rest[start + 2..];
+        let Some(end) = after_open.find("}}") else {
+            out.push_str(&rest[start..]);
+            rest = "";
+            break;
+        };
+        let expr = after_open[..end].trim();
+        if expr.starts_with("op://") || expr.starts_with("pm://") || expr.starts_with("bw://") {
+            let secret = resolve_op_uri_with_auth(
+                broker,
+                expr,
+                caller,
+                AccessMode::BlindInject,
+                capability_token,
+                auth_id,
+            )
+            .await?;
+            collected_secrets.push(secret.clone());
+            out.push_str(&secret);
+        } else {
+            out.push_str("{{");
+            out.push_str(expr);
+            out.push_str("}}");
+        }
+        rest = &after_open[end + 2..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
 pub async fn resolve_op_uri_with_auth(
     broker: &VaultBroker,
     uri: &str,
@@ -1126,16 +1493,10 @@ pub async fn resolve_op_uri_with_auth(
     capability_token: Option<&str>,
     auth_id: Option<&AuthIdentity>,
 ) -> Result<String, String> {
-    let rest = uri
-        .strip_prefix("op://")
-        .ok_or_else(|| format!("invalid op:// reference: {uri}"))?;
-    let parts: Vec<&str> = rest.split('/').collect();
-    if parts.len() != 3 || parts.iter().any(|p| p.is_empty()) {
-        return Err(format!(
-            "invalid op:// reference '{uri}': expected op://<vault>/<item>/<field>"
-        ));
-    }
-    let (vault, item_ref, field) = (parts[0], parts[1], parts[2]);
+    let parsed = crate::accounts::SecretUri::parse(uri).map_err(|e| e.to_string())?;
+    let vault = parsed.vault.as_str();
+    let item_ref = parsed.item.as_str();
+    let field = parsed.field.as_str();
     check_auth_scope(auth_id, Some(vault), mode)?;
     let item = broker
         .get_item(item_ref, Some(vault))
@@ -1148,7 +1509,7 @@ pub async fn resolve_op_uri_with_auth(
     authorize_tool(
         broker,
         caller,
-        "resolve_op_uri",
+        "resolve_secret_uri",
         Some(resolved_vault),
         Some(item.title.clone()),
         Some(field.to_string()),
@@ -1159,6 +1520,11 @@ pub async fn resolve_op_uri_with_auth(
         auth_id,
     )
     .await?;
+    if parsed.is_otp_attribute() {
+        return crate::otp::generate_totp_for_item(&item)
+            .map(|o| o.code)
+            .map_err(|e| e.to_string());
+    }
     extract_field(&item, field).ok_or_else(|| {
         format!(
             "field '{field}' not found on item '{}' in vault '{vault}'",

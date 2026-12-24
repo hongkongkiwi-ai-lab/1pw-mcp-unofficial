@@ -148,12 +148,35 @@ impl AuditLogger {
                 if trimmed.is_empty() {
                     continue;
                 }
-                if let Ok(entry) = serde_json::from_str::<AuditEntry>(trimmed) {
-                    last_hash = entry.entry_sha256.clone();
-                    if recent.len() == IN_MEMORY_RING_LIMIT {
-                        recent.pop_front();
+                match serde_json::from_str::<AuditEntry>(trimmed) {
+                    Ok(entry) => {
+                        if entry.prev_sha256 != last_hash {
+                            return Err(OpError::Protocol(format!(
+                                "audit log chain broken while opening {}: expected prev_sha256={} got {}",
+                                path.display(),
+                                last_hash,
+                                entry.prev_sha256
+                            )));
+                        }
+                        let recomputed = compute_entry_hash(&entry);
+                        if entry.entry_sha256 != recomputed {
+                            return Err(OpError::Protocol(format!(
+                                "audit log integrity check failed while opening {}: entry hash mismatch",
+                                path.display()
+                            )));
+                        }
+                        last_hash = entry.entry_sha256.clone();
+                        if recent.len() == IN_MEMORY_RING_LIMIT {
+                            recent.pop_front();
+                        }
+                        recent.push_back(entry);
                     }
-                    recent.push_back(entry);
+                    Err(e) => {
+                        return Err(OpError::Protocol(format!(
+                            "corrupt audit log line in {}: {e}",
+                            path.display()
+                        )));
+                    }
                 }
             }
         }

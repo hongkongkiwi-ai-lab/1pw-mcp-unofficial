@@ -74,7 +74,7 @@ impl DaemonClient {
     ) -> Result<Self> {
         let endpoint = DaemonEndpoint::parse(endpoint_str)?;
         let http = reqwest::Client::builder()
-            .user_agent("1pw-mcp-client/0.3.0")
+            .user_agent("password-manager-mcp-client/0.4.0")
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(120))
@@ -245,7 +245,7 @@ impl DaemonClient {
 
         let body_bytes = body.unwrap_or(&[]);
         let mut req = format!(
-            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nUser-Agent: 1pw-mcp-client/0.3.0\r\nConnection: close\r\n"
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nUser-Agent: password-manager-mcp-client/0.4.0\r\nConnection: close\r\n"
         );
         if let Some(ref tok) = self.api_token {
             req.push_str(&format!("Authorization: Bearer {tok}\r\n"));

@@ -10,7 +10,7 @@ use chrono::Utc;
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -76,6 +76,17 @@ pub enum PolicyAction {
     Always,
     /// Hard fail-closed block.
     Deny,
+}
+
+impl PolicyAction {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Session => "session",
+            Self::Always => "always",
+            Self::Deny => "deny",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -157,6 +168,12 @@ pub struct PolicyConfig {
     /// Optional public/local base URL (e.g. `http://127.0.0.1:8787`) used in webhook links.
     #[serde(default)]
     pub public_base_url: Option<String>,
+    /// Multi-account backend definitions (1Password B5, Bitwarden Official Cloud, Bitwarden Self-Hosted / Vaultwarden).
+    #[serde(default)]
+    pub accounts: Vec<crate::accounts::AccountConfig>,
+    /// Explicit host allowlist for `pm_http_request` blind proxy (e.g. `["api.github.com", "*.slack.com"]`).
+    #[serde(default)]
+    pub proxy_allowed_hosts: Vec<String>,
     /// Risk analysis & guardrail profile (`read_only`, `strict`, `guarded`, `auto`, `full`) + optional fast AI risk model.
     #[serde(default)]
     pub risk: RiskConfig,
@@ -166,6 +183,10 @@ pub struct PolicyConfig {
     pub api_tokens: Vec<ApiTokenConfig>,
     #[serde(default)]
     pub rules: Vec<PolicyRule>,
+    /// Optional path persisting revoked capability-token JTIs so daemon restarts cannot
+    /// resurrect revoked `OP1_LEASE` tokens. Written atomically with 0600 permissions.
+    #[serde(default)]
+    pub revocation_file: Option<std::path::PathBuf>,
 }
 
 fn default_action() -> PolicyAction {
@@ -191,10 +212,13 @@ impl Default for PolicyConfig {
             approval_mode: ApprovalMode::NonInteractive,
             approval_timeout_secs: 60,
             public_base_url: None,
+            accounts: Vec::new(),
+            proxy_allowed_hosts: Vec::new(),
             risk: RiskConfig::default(),
             webhooks: Vec::new(),
             api_tokens: Vec::new(),
             rules: Vec::new(),
+            revocation_file: None,
         }
     }
 }
@@ -207,7 +231,7 @@ impl PolicyConfig {
 
     /// Generate a well-documented starter `policy.toml` implementing the 3-tier model.
     pub fn starter_toml() -> &'static str {
-        r#"# 1pw-mcp tiered security & approval policy
+        r#"# password-manager-mcp tiered security & approval policy
 # Fail closed by default: anything not matched by a rule is denied.
 default_action = "deny"
 default_lease_ttl_secs = 3600
@@ -235,13 +259,32 @@ vaults = ["*"]
 modes = ["metadata", "admin"]
 action = "auto"
 
-# Dev-Agents vault: blind injection (`1pw-mcp run`) is automatic & logged
+# Dev-Agents vault: blind injection (`pm_run` / `password-manager-mcp run`) requires approval by default so unauthenticated HTTP callers cannot exfiltrate raw values
 [[rules]]
 name = "dev-blind-inject"
 vaults = ["Dev-Agents"]
 modes = ["blind_inject"]
-action = "auto"
+action = "always"
 max_risk = "medium"
+
+# Example multi-account configuration (1Password B5 + Bitwarden official cloud + self-hosted Vaultwarden)
+# [[accounts]]
+# name = "work-op"
+# provider = "1password"
+# snapshot = "~/.config/password-manager-mcp/work.1pw.json"
+# default = true
+#
+# [[accounts]]
+# name = "personal-bw"
+# provider = "bitwarden"
+# server_url = "https://vault.bitwarden.com"
+# email = "you@example.com"
+#
+# [[accounts]]
+# name = "homelab-vw"
+# provider = "vaultwarden"
+# server_url = "https://vault.home.lan"
+# email = "you@home.lan"
 
 # Exact path rule: allow live TOTP codes & SSH public keys in Dev-Agents without prompting
 [[rules]]
@@ -297,10 +340,37 @@ action = "always"
 # [[webhooks]]
 # name = "siem-generic"
 # kind = "generic"
-# url = "https://siem.internal/hooks/1pw-mcp"
+# url = "https://siem.internal/hooks/password-manager-mcp"
 # signing_secret = "replace-with-random-hmac-secret"
 # events = ["all"]
+#
+# Persist revoked capability-token JTIs so daemon restarts cannot resurrect revoked OP1_LEASE tokens:
+# revocation_file = "~/.password-manager-mcp/revoked-jtis.json"
 "#
+    }
+}
+
+/// Result of a `policy test` dry run (no side effects, no approvals).
+#[derive(Clone, Debug, Serialize)]
+pub struct DryRunOutcome {
+    pub matched_rule: String,
+    pub base_action: String,
+    pub effective_action: String,
+    pub requires_approval: bool,
+    pub lease_ttl_secs: Option<u64>,
+    pub risk_score: u8,
+    pub risk_level: String,
+    pub risk_reasons: Vec<String>,
+    pub risk_engine: String,
+    pub escalation_reason: Option<String>,
+}
+
+fn policy_action_str(a: PolicyAction) -> String {
+    match a {
+        PolicyAction::Auto => "auto".into(),
+        PolicyAction::Session => "session".into(),
+        PolicyAction::Always => "always".into(),
+        PolicyAction::Deny => "deny".into(),
     }
 }
 
@@ -360,6 +430,18 @@ pub struct CapabilityClaims {
     pub modes: Vec<AccessMode>,
     pub iat: u64,
     pub exp: u64,
+}
+
+/// Load persisted capability-token JTI revocations from an atomic 0600 JSON file.
+fn load_revocations(path: &std::path::Path) -> Option<HashMap<String, u64>> {
+    let bytes = std::fs::read(path).ok()?;
+    let map: HashMap<String, u64> = serde_json::from_slice(&bytes).ok()?;
+    let now = now_unix();
+    Some(
+        map.into_iter()
+            .filter(|(_, revoked_at)| now.saturating_sub(*revoked_at) < REVOCATION_RETENTION_SECS)
+            .collect(),
+    )
 }
 
 /// Mint an HMAC-SHA256 signed capability token (`v1.<payload_b64url>.<sig_b64url>`).
@@ -509,18 +591,29 @@ pub struct PolicyEngine {
     config: Arc<PolicyConfig>,
     audit: AuditLogger,
     leases: Arc<RwLock<HashMap<String, Lease>>>,
-    revoked_jtis: Arc<RwLock<HashSet<String>>>,
+    /// jti -> revoked_at_unix. Persisted to `config.revocation_file` when configured so daemon
+    /// restarts cannot resurrect revoked capability tokens.
+    revoked_jtis: Arc<RwLock<HashMap<String, u64>>>,
     pending: Arc<RwLock<HashMap<String, PendingEntry>>>,
     lease_secret: Option<Arc<Zeroizing<String>>>,
 }
 
+/// Revoked JTI entries older than this are pruned from the persistence file (max practical
+/// capability-token lifetime is far shorter).
+const REVOCATION_RETENTION_SECS: u64 = 90 * 24 * 3600;
+
 impl PolicyEngine {
     pub fn new(config: PolicyConfig, audit: AuditLogger, lease_secret: Option<String>) -> Self {
+        let revoked = config
+            .revocation_file
+            .as_deref()
+            .and_then(load_revocations)
+            .unwrap_or_default();
         Self {
             config: Arc::new(config),
             audit,
             leases: Arc::new(RwLock::new(HashMap::new())),
-            revoked_jtis: Arc::new(RwLock::new(HashSet::new())),
+            revoked_jtis: Arc::new(RwLock::new(revoked)),
             pending: Arc::new(RwLock::new(HashMap::new())),
             lease_secret: lease_secret.map(|s| Arc::new(Zeroizing::new(s))),
         }
@@ -536,6 +629,61 @@ impl PolicyEngine {
 
     pub fn config(&self) -> &PolicyConfig {
         &self.config
+    }
+
+    /// Side-effect-free dry run of the authorization pipeline for `policy test`:
+    /// risk assessment -> rule match -> `max_risk` ceiling -> guardrail profile.
+    /// Never prompts, mints leases, writes audit entries, or fires webhooks.
+    pub async fn evaluate_dry(&self, req: &AuthzRequest) -> DryRunOutcome {
+        let risk_ctx = RiskContext {
+            caller: &req.caller,
+            action: &req.action,
+            mode: req.mode,
+            vault: req.vault.as_deref(),
+            item: req.item.as_deref(),
+            field: req.field.as_deref(),
+            category: req.category.as_deref(),
+            tags: &req.tags,
+        };
+        let risk = assess_risk(&self.config.risk, &risk_ctx).await;
+        let (rule_name, base_action, rule_ttl, max_risk) = self.match_rule(req);
+        let mut effective = base_action;
+        let mut escalation_reason: Option<String> = None;
+        if let Some(ceiling) = max_risk
+            && risk.level > ceiling
+            && effective == PolicyAction::Auto
+        {
+            effective = if risk.level >= RiskLevel::Critical {
+                PolicyAction::Always
+            } else {
+                PolicyAction::Session
+            };
+            escalation_reason = Some(format!(
+                "risk {} ({}) exceeded rule '{}' max_risk {}",
+                risk.level.as_str(),
+                risk.score,
+                rule_name,
+                ceiling.as_str()
+            ));
+        }
+        let (guarded, guardrail_reason) =
+            apply_guardrails(&self.config.risk, req.mode, effective, &risk);
+        effective = guarded;
+        if guardrail_reason.is_some() {
+            escalation_reason = guardrail_reason;
+        }
+        DryRunOutcome {
+            matched_rule: rule_name,
+            base_action: policy_action_str(base_action),
+            effective_action: policy_action_str(effective),
+            requires_approval: matches!(effective, PolicyAction::Session | PolicyAction::Always),
+            lease_ttl_secs: rule_ttl,
+            risk_score: risk.score,
+            risk_level: risk.level.as_str().into(),
+            risk_reasons: risk.reasons,
+            risk_engine: risk.engine,
+            escalation_reason,
+        }
     }
 
     /// Evaluate risk, guardrail profile, policy rules, active session leases, capability tokens, and interactive/webhook approval.
@@ -790,9 +938,68 @@ impl PolicyEngine {
 
     pub async fn revoke_lease(&self, id: &str) -> bool {
         if id.starts_with("cap_") {
-            return self.revoked_jtis.write().await.insert(id.to_string());
+            let newly_revoked = self
+                .revoked_jtis
+                .write()
+                .await
+                .insert(id.to_string(), now_unix())
+                .is_none();
+            self.persist_revocations().await;
+            return newly_revoked;
         }
         self.leases.write().await.remove(id).is_some()
+    }
+
+    /// Atomically persist the revocation set (pruning entries older than the retention window).
+    async fn persist_revocations(&self) {
+        let Some(ref path) = self.config.revocation_file else {
+            return;
+        };
+        let now = now_unix();
+        let snapshot: std::collections::BTreeMap<String, u64> = {
+            let mut guard = self.revoked_jtis.write().await;
+            guard.retain(|_, revoked_at| {
+                now.saturating_sub(*revoked_at) < REVOCATION_RETENTION_SECS
+            });
+            guard.iter().map(|(k, v)| (k.clone(), *v)).collect()
+        };
+        let json = match serde_json::to_string_pretty(&snapshot) {
+            Ok(j) => j,
+            Err(e) => {
+                tracing::warn!(error = %e, "failed to serialize JTI revocations");
+                return;
+            }
+        };
+        let path = path.clone();
+        let _ = tokio::task::spawn_blocking(move || -> std::result::Result<(), std::io::Error> {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let tmp = path.with_file_name(format!(
+                ".{}.tmp-{}",
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("revocations"),
+                uuid::Uuid::new_v4().simple()
+            ));
+            #[cfg(unix)]
+            {
+                use std::io::Write;
+                use std::os::unix::fs::OpenOptionsExt;
+                let mut f = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&tmp)?;
+                f.write_all(json.as_bytes())?;
+                f.sync_all()?;
+            }
+            #[cfg(not(unix))]
+            std::fs::write(&tmp, json.as_bytes())?;
+            std::fs::rename(&tmp, &path)?;
+            Ok(())
+        })
+        .await;
     }
 
     pub async fn revoke_all_leases(&self) -> usize {
@@ -934,7 +1141,7 @@ impl PolicyEngine {
             return Ok(None);
         };
         let claims = verify_capability_token(secret.as_str(), token)?;
-        if self.revoked_jtis.read().await.contains(&claims.jti) {
+        if self.revoked_jtis.read().await.contains_key(&claims.jti) {
             return Err(OpError::Unauthorized(
                 "capability lease token has been revoked".into(),
             ));
@@ -993,7 +1200,7 @@ impl PolicyEngine {
             .as_ref()
             .ok_or_else(|| OpError::Unauthorized("lease_secret not configured".into()))?;
         let claims = verify_capability_token(secret.as_str(), token)?;
-        if self.revoked_jtis.read().await.contains(&claims.jti) {
+        if self.revoked_jtis.read().await.contains_key(&claims.jti) {
             return Err(OpError::Unauthorized(
                 "capability lease token has been revoked".into(),
             ));
@@ -1147,40 +1354,43 @@ impl PolicyEngine {
             Some(risk.level.as_str().into()),
             Some(risk.engine.clone()),
         );
+        // Every authorization decision is dispatched so SIEM targets with `events = ["all"]`
+        // observe the full stream (allow_auto, lease_hit, capability_token included).
         let event_name = match decision {
-            AuditDecision::Denied => Some("denied"),
-            AuditDecision::ApprovedSession => Some("approved_session"),
-            AuditDecision::ApprovedOnce => Some("approved_once"),
-            _ => None,
+            AuditDecision::Denied => "denied",
+            AuditDecision::ApprovedSession => "approved_session",
+            AuditDecision::ApprovedOnce => "approved_once",
+            AuditDecision::AllowAuto => "allow_auto",
+            AuditDecision::LeaseHit => "lease_hit",
+            AuditDecision::CapabilityToken => "capability_token",
+            AuditDecision::Error => "error",
         };
-        if let Some(ev) = event_name {
-            dispatch_webhooks(
-                &self.config.webhooks,
-                WebhookEvent {
-                    event: ev.into(),
-                    ts: entry.ts,
-                    req_id: entry.req_id,
-                    caller: entry.caller,
-                    action: entry.action,
-                    vault: entry.vault,
-                    item: entry.item,
-                    field: entry.field,
-                    mode: entry.mode,
-                    decision: Some(ev.into()),
-                    lease_id,
-                    approve_url: None,
-                    deny_url: None,
-                    risk_score: Some(risk.score),
-                    risk_level: Some(risk.level.as_str().into()),
-                },
-            );
-        }
+        dispatch_webhooks(
+            &self.config.webhooks,
+            WebhookEvent {
+                event: event_name.into(),
+                ts: entry.ts,
+                req_id: entry.req_id,
+                caller: entry.caller,
+                action: entry.action,
+                vault: entry.vault,
+                item: entry.item,
+                field: entry.field,
+                mode: entry.mode,
+                decision: Some(event_name.into()),
+                lease_id,
+                approve_url: None,
+                deny_url: None,
+                risk_score: Some(risk.score),
+                risk_level: Some(risk.level.as_str().into()),
+            },
+        );
     }
 }
 
 async fn prompt_tty(req: &AuthzRequest, action: PolicyAction, ttl_secs: u64) -> ApprovalOutcome {
     let prompt_text = format!(
-        "\n[1pw-mcp approval] caller={} mode={} vault={} item={} field={}\n",
+        "\n[password-manager-mcp approval] caller={} mode={} vault={} item={} field={}\n",
         req.caller,
         req.mode.as_str(),
         req.vault.as_deref().unwrap_or("*"),
@@ -1284,7 +1494,7 @@ async fn prompt_macos_touchid(
     #[cfg(target_os = "macos")]
     {
         let reason = format!(
-            "1pw-mcp: allow {} ({}) on {}/{}",
+            "password-manager-mcp: allow {} ({}) on {}/{}",
             sanitize_applescript(&req.caller),
             req.mode.as_str(),
             sanitize_applescript(req.vault.as_deref().unwrap_or("*")),
@@ -1295,7 +1505,7 @@ import Foundation
 import LocalAuthentication
 let ctx = LAContext()
 var err: NSError?
-let reason = ProcessInfo.processInfo.environment["OP1_TOUCHID_REASON"] ?? "Approve 1pw-mcp secret access"
+let reason = ProcessInfo.processInfo.environment["OP1_TOUCHID_REASON"] ?? "Approve password-manager-mcp secret access"
 guard ctx.canEvaluatePolicy(.deviceOwnerAuthentication, error: &err) else { exit(2) }
 let sema = DispatchSemaphore(value: 0)
 var ok = false
@@ -1355,11 +1565,11 @@ async fn prompt_native_dialog(
         );
         let script = if allow_session {
             format!(
-                "button returned of (display dialog \"{msg}\" with title \"1pw-mcp Approval\" buttons {{\"Deny\", \"Approve Once\", \"Approve Session\"}} default button \"Deny\" with icon caution)"
+                "button returned of (display dialog \"{msg}\" with title \"password-manager-mcp Approval\" buttons {{\"Deny\", \"Approve Once\", \"Approve Session\"}} default button \"Deny\" with icon caution)"
             )
         } else {
             format!(
-                "button returned of (display dialog \"{msg}\" with title \"1pw-mcp Approval\" buttons {{\"Deny\", \"Approve Once\"}} default button \"Deny\" with icon caution)"
+                "button returned of (display dialog \"{msg}\" with title \"password-manager-mcp Approval\" buttons {{\"Deny\", \"Approve Once\"}} default button \"Deny\" with icon caution)"
             )
         };
         let out = tokio::process::Command::new("/usr/bin/osascript")
@@ -1507,22 +1717,35 @@ mod tests {
             Some("test-lease-secret".into()),
         );
 
-        // Auto-allowed blind_inject on Dev-Agents
-        let grant = engine
-            .authorize(AuthzRequest {
-                caller: "agent".into(),
-                action: "run".into(),
-                vault: Some("Dev-Agents".into()),
-                item: Some("GitHub Token".into()),
-                field: Some("credential".into()),
-                mode: AccessMode::BlindInject,
-                capability_token: None,
-                category: Some("102".into()),
-                tags: vec!["dev".into()],
+        // Blind inject on Dev-Agents requires explicit approval in starter_toml() (fails closed if not approved)
+        let blind_task = {
+            let eng_clone = engine.clone();
+            tokio::spawn(async move {
+                eng_clone
+                    .authorize(AuthzRequest {
+                        caller: "agent".into(),
+                        action: "run".into(),
+                        vault: Some("Dev-Agents".into()),
+                        item: Some("GitHub Token".into()),
+                        field: Some("credential".into()),
+                        mode: AccessMode::BlindInject,
+                        capability_token: None,
+                        category: Some("102".into()),
+                        tags: vec!["dev".into()],
+                    })
+                    .await
             })
-            .await
-            .unwrap();
-        assert_eq!(grant.decision, AuditDecision::AllowAuto);
+        };
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let pending = engine.list_pending().await;
+        assert_eq!(pending.len(), 1);
+        assert!(
+            engine
+                .resolve_pending(&pending[0].req_id, ApprovalOutcome::ApproveOnce)
+                .await
+        );
+        let grant = blind_task.await.unwrap().unwrap();
+        assert_eq!(grant.decision, AuditDecision::ApprovedOnce);
 
         // Exact path rule: op://Dev-Agents/*/public_key is auto-allowed for read_field
         let pub_grant = engine

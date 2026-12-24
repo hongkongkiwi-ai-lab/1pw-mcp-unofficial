@@ -1,12 +1,12 @@
-use onepw_mcp::broker::VaultBroker;
-use onepw_mcp::crypto::auk::AccountUnlockKey;
-use onepw_mcp::crypto::secret_key::SecretKey;
-use onepw_mcp::mcp::{
+use password_manager_mcp::broker::VaultBroker;
+use password_manager_mcp::crypto::auk::AccountUnlockKey;
+use password_manager_mcp::crypto::secret_key::SecretKey;
+use password_manager_mcp::mcp::{
     JsonRpcRequest, extract_field, handle_mcp_request, redact_concealed, resolve_op_uri,
 };
-use onepw_mcp::protocol::b5::DecryptedItem;
-use onepw_mcp::server::{AppState, build_router};
-use onepw_mcp::store::EncryptedSnapshot;
+use password_manager_mcp::protocol::b5::DecryptedItem;
+use password_manager_mcp::server::{AppState, build_router};
+use password_manager_mcp::store::EncryptedSnapshot;
 use serde_json::json;
 
 #[tokio::test]
@@ -55,7 +55,7 @@ async fn end_to_end_snapshot_broker_mcp_and_http() {
     assert!(init_resp.error.is_none());
     assert_eq!(
         init_resp.result.unwrap()["serverInfo"]["name"],
-        json!("1pw-mcp")
+        json!("password-manager-mcp")
     );
 
     // Invalid jsonrpc version returns -32600
@@ -222,6 +222,8 @@ fn redacts_sections_b5_fields_and_password_history() {
         title: "Prod Login".into(),
         overview: json!({}),
         details: details.clone(),
+        account: None,
+        provider: None,
     };
     assert_eq!(
         extract_field(&item, "password").as_deref(),
@@ -248,12 +250,12 @@ fn redacts_sections_b5_fields_and_password_history() {
 #[tokio::test]
 async fn policy_session_lease_webhooks_ui_and_audit_end_to_end() {
     use axum::{Router, body::Bytes, http::HeaderMap, routing::post};
-    use onepw_mcp::audit::{AuditLogger, verify_audit_log};
-    use onepw_mcp::policy::{
+    use password_manager_mcp::audit::{AuditLogger, verify_audit_log};
+    use password_manager_mcp::policy::{
         AccessMode, ApprovalMode, PolicyAction, PolicyConfig, PolicyEngine, PolicyRule,
         mint_capability_token,
     };
-    use onepw_mcp::webhook::{WebhookConfig, WebhookKind, sign_webhook_payload};
+    use password_manager_mcp::webhook::{WebhookConfig, WebhookKind, sign_webhook_payload};
     use std::sync::Arc;
     use tokio::sync::Mutex;
 
@@ -299,6 +301,9 @@ async fn policy_session_lease_webhooks_ui_and_audit_end_to_end() {
         approval_mode: ApprovalMode::Webhook,
         approval_timeout_secs: 5,
         public_base_url: Some("http://127.0.0.1:8787".into()),
+        accounts: vec![],
+        proxy_allowed_hosts: vec![],
+        revocation_file: None,
         risk: Default::default(),
         webhooks: vec![WebhookConfig {
             name: "test-hook".into(),
@@ -308,6 +313,7 @@ async fn policy_session_lease_webhooks_ui_and_audit_end_to_end() {
             auth_header: None,
             chat_id: None,
             events: vec!["all".into()],
+            allow_private: true,
         }],
         api_tokens: vec![],
         rules: vec![
@@ -371,7 +377,7 @@ async fn policy_session_lease_webhooks_ui_and_audit_end_to_end() {
             .text()
             .await
             .unwrap()
-            .contains("1pw-mcp Control Plane")
+            .contains("password-manager-mcp Control Plane")
     );
 
     // Raw reveal is denied by default_action = Deny
@@ -500,9 +506,9 @@ async fn policy_session_lease_webhooks_ui_and_audit_end_to_end() {
 
 #[tokio::test]
 async fn multi_method_auth_and_signed_callback_end_to_end() {
-    use onepw_mcp::audit::AuditLogger;
-    use onepw_mcp::auth::{ApiTokenConfig, sha256_hex};
-    use onepw_mcp::policy::{
+    use password_manager_mcp::audit::AuditLogger;
+    use password_manager_mcp::auth::{ApiTokenConfig, sha256_hex};
+    use password_manager_mcp::policy::{
         AccessMode, ApprovalMode, PolicyAction, PolicyConfig, PolicyEngine, PolicyRule,
         mint_capability_token, sign_approval_callback,
     };
@@ -515,6 +521,9 @@ async fn multi_method_auth_and_signed_callback_end_to_end() {
         approval_mode: ApprovalMode::Webhook,
         approval_timeout_secs: 5,
         public_base_url: Some("http://127.0.0.1:8787".into()),
+        accounts: vec![],
+        proxy_allowed_hosts: vec![],
+        revocation_file: None,
         risk: Default::default(),
         webhooks: vec![],
         api_tokens: vec![ApiTokenConfig {
@@ -704,7 +713,7 @@ async fn multi_method_auth_and_signed_callback_end_to_end() {
             .text()
             .await
             .unwrap()
-            .contains("Confirm 1pw-mcp Action")
+            .contains("Confirm password-manager-mcp Action")
     );
 
     // Still pending after GET
@@ -738,9 +747,9 @@ async fn multi_method_auth_and_signed_callback_end_to_end() {
 
 #[tokio::test]
 async fn daemon_client_http_uds_and_write_rotate_end_to_end() {
-    use onepw_mcp::audit::AuditLogger;
-    use onepw_mcp::client::DaemonClient;
-    use onepw_mcp::policy::{
+    use password_manager_mcp::audit::AuditLogger;
+    use password_manager_mcp::client::DaemonClient;
+    use password_manager_mcp::policy::{
         AccessMode, ApprovalMode, PolicyAction, PolicyConfig, PolicyEngine, PolicyRule,
     };
 
@@ -758,6 +767,9 @@ async fn daemon_client_http_uds_and_write_rotate_end_to_end() {
         approval_mode: ApprovalMode::NonInteractive,
         approval_timeout_secs: 5,
         public_base_url: None,
+        accounts: vec![],
+        proxy_allowed_hosts: vec![],
+        revocation_file: None,
         risk: Default::default(),
         webhooks: vec![],
         api_tokens: vec![],
@@ -918,14 +930,14 @@ async fn daemon_client_http_uds_and_write_rotate_end_to_end() {
 #[tokio::test]
 async fn security_hardening_risk_guardrails_and_rich_items_end_to_end() {
     use axum::{Json, Router, routing::post};
-    use onepw_mcp::audit::AuditLogger;
-    use onepw_mcp::auth::{ApiTokenConfig, sha256_hex};
-    use onepw_mcp::client::DaemonClient;
-    use onepw_mcp::policy::{
+    use password_manager_mcp::audit::AuditLogger;
+    use password_manager_mcp::auth::{ApiTokenConfig, sha256_hex};
+    use password_manager_mcp::client::DaemonClient;
+    use password_manager_mcp::policy::{
         AccessMode, ApprovalMode, PolicyAction, PolicyConfig, PolicyEngine, PolicyRule,
         mint_capability_token,
     };
-    use onepw_mcp::risk::{GuardrailProfile, RiskConfig};
+    use password_manager_mcp::risk::{GuardrailProfile, RiskConfig};
 
     // 1. Mock fast-model OpenAI-compatible risk scoring server
     let mock_risk_app = Router::new().route(
@@ -966,6 +978,9 @@ async fn security_hardening_risk_guardrails_and_rich_items_end_to_end() {
         approval_mode: ApprovalMode::NonInteractive,
         approval_timeout_secs: 5,
         public_base_url: None,
+        accounts: vec![],
+        proxy_allowed_hosts: vec![],
+        revocation_file: None,
         risk: RiskConfig {
             enabled: true,
             profile: GuardrailProfile::Guarded,
@@ -1234,4 +1249,199 @@ async fn security_hardening_risk_guardrails_and_rich_items_end_to_end() {
         .unwrap();
     assert_eq!(runbook_only.as_array().unwrap().len(), 1);
     assert_eq!(runbook_only[0]["title"], json!("Dev Runbook Note"));
+}
+
+#[tokio::test]
+async fn tcp_transport_blocks_blind_inject_and_rate_limits_auth() {
+    use password_manager_mcp::audit::AuditLogger;
+    use password_manager_mcp::policy::{
+        AccessMode, PolicyConfig, PolicyEngine, mint_capability_token,
+    };
+    use password_manager_mcp::server::TransportKind;
+    use std::time::Duration;
+
+    let lease_secret = "tcp-gate-lease-secret";
+    let engine = PolicyEngine::new(
+        PolicyConfig {
+            revocation_file: None,
+            ..PolicyConfig::default()
+        },
+        AuditLogger::in_memory(),
+        Some(lease_secret.into()),
+    );
+    let sk = SecretKey::generate();
+    let snap = EncryptedSnapshot::create_demo(
+        "agent@example.com",
+        "correct-horse-battery-staple",
+        &sk,
+        1_000,
+    )
+    .unwrap();
+    let auk = AccountUnlockKey::new("agent@example.com", "correct-horse-battery-staple", sk);
+    let broker = VaultBroker::with_policy(vec!["Dev-Agents".into()], None, engine);
+    broker
+        .unlock_from_snapshot(&auk, &snap, "tcp-gate")
+        .await
+        .unwrap();
+
+    let state = AppState::new(broker.clone(), Some("s3cret-global-token".into()));
+    let app = build_router(state).layer(axum::Extension(TransportKind::Tcp));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let svc = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
+    tokio::spawn(async move {
+        axum::serve(listener, svc).await.unwrap();
+    });
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    // 1. Blind-inject-only capability token CANNOT extract raw secrets over TCP.
+    let (blind_tok, _) = mint_capability_token(
+        lease_secret,
+        "blind-runner",
+        vec!["Dev-Agents".into()],
+        vec!["*".into()],
+        vec![AccessMode::BlindInject],
+        300,
+    )
+    .unwrap();
+    let denied = client
+        .post(format!("{base}/api/v1/inject/resolve"))
+        .header("Authorization", format!("Lease {blind_tok}"))
+        .json(&json!({ "uri": "op://Dev-Agents/GitHub Personal Access Token/credential" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        denied.status(),
+        403,
+        "blind-only lease must be rejected over TCP"
+    );
+
+    // 2. The same token still works over a trusted-local (UDS-equivalent) transport.
+    let local_state = AppState::new(broker, None);
+    let local_app = build_router(local_state).layer(axum::Extension(TransportKind::Uds));
+    let local_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local_addr = local_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(local_listener, local_app).await.unwrap();
+    });
+    let local_base = format!("http://{local_addr}");
+    let local_client = reqwest::Client::new();
+    let allowed = local_client
+        .post(format!("{local_base}/api/v1/inject/resolve"))
+        .header("Authorization", format!("Lease {blind_tok}"))
+        .json(&json!({ "uri": "op://Dev-Agents/GitHub Personal Access Token/credential" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(allowed.status(), 200);
+    let value: serde_json::Value = allowed.json().await.unwrap();
+    assert_eq!(
+        value["value"],
+        json!("ghp_demo_self_hosted_secret_token_12345")
+    );
+
+    // 4. Global-token callers are bound to the token fingerprint; X-OP1-Caller cannot impersonate.
+    let attributed = client
+        .get(format!("{base}/api/v1/vaults"))
+        .header("Authorization", "Bearer s3cret-global-token")
+        .header("X-OP1-Caller", "claude-agent")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(attributed.status(), 200);
+    let audit: serde_json::Value = client
+        .get(format!("{base}/api/v1/audit?limit=5"))
+        .header("Authorization", "Bearer s3cret-global-token")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let entries = audit.as_array().unwrap();
+    assert!(
+        entries
+            .iter()
+            .any(|e| e["caller"].as_str().unwrap_or("").starts_with("tok_")),
+        "bearer caller must be fingerprint-bound, not the spoofed X-OP1-Caller header"
+    );
+
+    // 3. Failed-auth rate limiting: after 30 bad-token 401s the peer gets 429.
+    let mut saw_429 = false;
+    for _ in 0..32 {
+        let resp = client
+            .get(format!("{base}/api/v1/vaults"))
+            .header("Authorization", "Bearer wrong-token")
+            .send()
+            .await
+            .unwrap();
+        if resp.status() == 429 {
+            saw_429 = true;
+        }
+    }
+    assert!(saw_429, "expected 429 after repeated failed auths");
+    tokio::time::sleep(Duration::from_millis(10)).await;
+}
+
+#[tokio::test]
+async fn revoked_jti_persistence_and_policy_dry_run() {
+    use password_manager_mcp::audit::AuditLogger;
+    use password_manager_mcp::policy::{
+        AccessMode, AuthzRequest, PolicyConfig, PolicyEngine, mint_capability_token,
+    };
+
+    let dir = std::env::temp_dir().join(format!("pm-mcp-revoke-test-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let revocation_file = dir.join("revoked-jtis.json");
+    let secret = "persistence-lease-secret";
+
+    let mk_cfg = || PolicyConfig {
+        revocation_file: Some(revocation_file.clone()),
+        ..PolicyConfig::default()
+    };
+    let engine = PolicyEngine::new(mk_cfg(), AuditLogger::in_memory(), Some(secret.into()));
+    let (tok, claims) = mint_capability_token(
+        secret,
+        "ci-runner",
+        vec!["Dev-Agents".into()],
+        vec!["*".into()],
+        vec![AccessMode::BlindInject],
+        600,
+    )
+    .unwrap();
+    assert!(engine.verify_lease_identity(&tok).await.is_ok());
+    assert!(engine.revoke_lease(&claims.jti).await);
+    assert!(engine.verify_lease_identity(&tok).await.is_err());
+    assert!(
+        revocation_file.exists(),
+        "revocation file must be persisted"
+    );
+
+    // A fresh engine (daemon restart) must still consider the JTI revoked.
+    let engine2 = PolicyEngine::new(mk_cfg(), AuditLogger::in_memory(), Some(secret.into()));
+    assert!(
+        engine2.verify_lease_identity(&tok).await.is_err(),
+        "revoked JTI must survive an engine restart"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Policy dry run: read_field on a prod-named vault escalates or denies, never returns secrets.
+    let dry_engine = PolicyEngine::permissive_default();
+    let outcome = dry_engine
+        .evaluate_dry(&AuthzRequest {
+            caller: "simulated-agent".into(),
+            action: "cli_get_field".into(),
+            vault: Some("Production".into()),
+            item: Some("Stripe API Key".into()),
+            field: Some("credential".into()),
+            category: None,
+            tags: vec![],
+            mode: AccessMode::ReadField,
+            capability_token: None,
+        })
+        .await;
+    assert_eq!(outcome.matched_rule, "default");
+    assert!(!outcome.risk_reasons.is_empty());
 }

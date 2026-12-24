@@ -178,7 +178,7 @@ impl Keyring {
         let pri_plain = Zeroizing::new(self.decrypt_sym(enc_pri_key)?);
         let pri_jwk: RsaPrivateJwk = serde_json::from_slice(&pri_plain)?;
         let pri_key = pri_jwk.to_private_key()?;
-        self.insert_pri(pri_jwk.kid, pri_key);
+        self.insert_pri(pri_jwk.kid.clone(), pri_key);
         Ok(())
     }
 

@@ -1,4 +1,4 @@
-use crate::auth::{AuthIdentity, TokenVerifier};
+use crate::auth::{AuthIdentity, TokenVerifier, sha256_hex};
 use crate::broker::{NewFieldSpec, VaultBroker, item_tags};
 use crate::crypto::jwe::b64url_encode;
 use crate::error::OpError;
@@ -17,11 +17,76 @@ use axum::{
     response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
+use ipnet::IpNet;
 use rand::RngCore;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::net::SocketAddr;
+use std::collections::{HashMap, VecDeque};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// Connection transport, attached as a request extension by the per-listener serve entrypoints.
+/// Absent only for direct `build_router` users (tests, embedded embedders): treated as a trusted
+/// local connection for blind-inject semantics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransportKind {
+    Tcp,
+    Uds,
+}
+
+/// Per-peer sliding-window rate limiter for failed HTTP authentications (401 responses).
+type FailureLog = (VecDeque<Instant>, Option<Instant>);
+
+#[derive(Default)]
+pub struct AuthRateLimiter {
+    /// peer ip -> (failure timestamps within window, blocked_until)
+    failures: std::sync::Mutex<HashMap<IpAddr, FailureLog>>,
+}
+
+impl AuthRateLimiter {
+    pub const MAX_FAILURES: usize = 30;
+    pub const WINDOW: Duration = Duration::from_secs(60);
+    pub const BLOCK: Duration = Duration::from_secs(300);
+
+    fn is_blocked(&self, ip: &IpAddr) -> bool {
+        let mut guard = self.failures.lock().unwrap();
+        Self::prune(&mut guard, ip);
+        guard
+            .get(ip)
+            .and_then(|(_, blocked)| *blocked)
+            .is_some_and(|until| Instant::now() < until)
+    }
+
+    fn record_failure(&self, ip: &IpAddr) {
+        let mut guard = self.failures.lock().unwrap();
+        Self::prune(&mut guard, ip);
+        let entry = guard.entry(*ip).or_default();
+        entry.0.push_back(Instant::now());
+        if entry.0.len() >= Self::MAX_FAILURES {
+            entry.1 = Some(Instant::now() + Self::BLOCK);
+            entry.0.clear();
+        }
+    }
+
+    fn record_success(&self, ip: &IpAddr) {
+        self.failures.lock().unwrap().remove(ip);
+    }
+
+    fn prune(map: &mut std::sync::MutexGuard<'_, HashMap<IpAddr, FailureLog>>, ip: &IpAddr) {
+        let Some(entry) = map.get_mut(ip) else {
+            return;
+        };
+        let cutoff = Instant::now() - Self::WINDOW;
+        entry.0.retain(|t| *t > cutoff);
+        if let Some(until) = entry.1
+            && Instant::now() >= until
+        {
+            entry.1 = None;
+            entry.0.clear();
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct AppState {
@@ -29,6 +94,9 @@ pub struct AppState {
     pub tokens: Arc<TokenVerifier>,
     /// Optional trusted reverse-proxy user header (e.g. `Tailscale-User-Login`, `X-Forwarded-User`).
     pub trust_proxy_header: Option<Arc<String>>,
+    /// CIDR allowlist of peers allowed to set the trusted proxy header (fail-closed).
+    pub trusted_proxy_cidrs: Vec<IpNet>,
+    pub auth_limiter: Arc<AuthRateLimiter>,
 }
 
 impl AppState {
@@ -40,6 +108,8 @@ impl AppState {
             broker,
             tokens: Arc::new(tokens),
             trust_proxy_header: None,
+            trusted_proxy_cidrs: Vec::new(),
+            auth_limiter: Arc::new(AuthRateLimiter::default()),
         }
     }
 
@@ -49,6 +119,26 @@ impl AppState {
             .filter(|h| !h.is_empty())
             .map(Arc::new);
         self
+    }
+
+    pub fn with_trusted_proxy_cidrs(mut self, cidrs: Vec<IpNet>) -> Self {
+        self.trusted_proxy_cidrs = cidrs;
+        self
+    }
+
+    /// Effective proxy trust: when a proxy header is configured with no explicit CIDR allowlist,
+    /// fall back to loopback-only (strict default).
+    pub fn effective_proxy_cidrs(&self) -> Vec<IpNet> {
+        if !self.trusted_proxy_cidrs.is_empty() {
+            self.trusted_proxy_cidrs.clone()
+        } else if self.trust_proxy_header.is_some() {
+            vec![
+                "127.0.0.1/32".parse().expect("valid cidr"),
+                "::1/128".parse().expect("valid cidr"),
+            ]
+        } else {
+            Vec::new()
+        }
     }
 }
 
@@ -119,6 +209,7 @@ async fn check_auth(state: &AppState, headers: &HeaderMap) -> Result<AuthIdentit
                 method: "lease",
                 allowed_vaults: claims.vaults,
                 allowed_modes: claims.modes,
+                credential_fingerprint: Some(credential_fingerprint(tok)),
             });
         }
     }
@@ -147,10 +238,13 @@ async fn check_auth(state: &AppState, headers: &HeaderMap) -> Result<AuthIdentit
             method: "lease",
             allowed_vaults: claims.vaults,
             allowed_modes: claims.modes,
+            credential_fingerprint: Some(credential_fingerprint(&lease_tok)),
         });
     }
 
-    // 4. Opt-in trusted reverse proxy user header (Tailscale Serve / Cloudflare Access / mTLS proxy)
+    // 4. Opt-in trusted reverse proxy user header (Tailscale Serve / Cloudflare Access / mTLS proxy).
+    // Peer identity is validated against the trusted-proxy CIDR allowlist by `trusted_proxy_guard`
+    // before this point.
     if let Some(hdr_name) = &state.trust_proxy_header
         && let Some(user) = headers
             .get(hdr_name.as_str())
@@ -162,6 +256,7 @@ async fn check_auth(state: &AppState, headers: &HeaderMap) -> Result<AuthIdentit
             method: "proxy_header",
             allowed_vaults: Vec::new(),
             allowed_modes: Vec::new(),
+            credential_fingerprint: None,
         });
     }
 
@@ -172,6 +267,7 @@ async fn check_auth(state: &AppState, headers: &HeaderMap) -> Result<AuthIdentit
             method: "unauthenticated",
             allowed_vaults: Vec::new(),
             allowed_modes: Vec::new(),
+            credential_fingerprint: None,
         });
     }
 
@@ -180,6 +276,12 @@ async fn check_auth(state: &AppState, headers: &HeaderMap) -> Result<AuthIdentit
         Json(json!({ "error": "unauthorized" })),
     )
         .into_response())
+}
+
+/// Short SHA-256 fingerprint of a presented credential, binding leases to the token itself.
+fn credential_fingerprint(token: &str) -> String {
+    let digest = sha256_hex(token);
+    digest[..16].to_string()
 }
 
 fn require_admin_auth(id: &AuthIdentity) -> Result<(), Response> {
@@ -238,15 +340,18 @@ fn vault_allowed_by_identity(id: &AuthIdentity, vault_name: &str, vault_uuid: &s
 }
 
 fn extract_caller_for(headers: &HeaderMap, id: &AuthIdentity) -> String {
-    if id.method == "scoped_token" || id.method == "lease" || id.method == "proxy_header" {
-        // Cryptographically bound caller identity takes precedence over client-supplied header.
-        return id.caller.clone();
+    if id.method == "unauthenticated" {
+        // Loopback/UDS local callers may self-label via header (same-user trust boundary).
+        return headers
+            .get("x-op1-caller")
+            .and_then(|v| v.to_str().ok())
+            .and_then(sanitize_caller)
+            .unwrap_or_else(|| id.caller.clone());
     }
-    headers
-        .get("x-op1-caller")
-        .and_then(|v| v.to_str().ok())
-        .and_then(sanitize_caller)
-        .unwrap_or_else(|| id.caller.clone())
+    // bearer / scoped_token / lease / proxy_header: caller is bound to the presented credential.
+    // The client-supplied X-OP1-Caller header is ignored so it cannot impersonate another caller
+    // and piggyback their session lease or approval history.
+    id.caller.clone()
 }
 
 fn extract_lease_token(headers: &HeaderMap) -> Option<String> {
@@ -324,8 +429,10 @@ async fn authorize_admin_action(
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health))
+        .route("/readyz", get(health))
         .route("/ui", get(ui_page))
         .route("/api/v1/status", get(api_status))
+        .route("/api/v1/accounts", get(api_accounts))
         .route("/api/v1/lock", post(api_lock))
         .route("/api/v1/vaults", get(api_vaults))
         .route("/api/v1/items", get(api_items).post(api_create_item))
@@ -347,12 +454,118 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/v1/audit", get(api_audit_tail))
         .route("/mcp", post(mcp_http))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            trusted_proxy_guard,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            auth_rate_limit_middleware,
+        ))
+        .layer(axum::middleware::from_fn(security_headers_middleware))
         .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
         .with_state(state)
 }
 
+async fn security_headers_middleware(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let mut resp = next.run(req).await;
+    let headers = resp.headers_mut();
+    headers
+        .entry("cache-control")
+        .or_insert_with(|| HeaderValue::from_static("no-store"));
+    headers
+        .entry("x-content-type-options")
+        .or_insert_with(|| HeaderValue::from_static("nosniff"));
+    headers
+        .entry("referrer-policy")
+        .or_insert_with(|| HeaderValue::from_static("no-referrer"));
+    headers
+        .entry("x-frame-options")
+        .or_insert_with(|| HeaderValue::from_static("DENY"));
+    resp
+}
+
+/// Fail-closed guard for the trusted reverse proxy identity header: only peers within the
+/// configured CIDR allowlist may set `--trust-proxy-header` identities. Requests without peer
+/// info (Unix domain socket, or direct `build_router` embedders) are treated as local-trusted;
+/// production `serve()` always attaches `ConnectInfo`, so enforcement is complete there.
+async fn trusted_proxy_guard(
+    State(state): State<AppState>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let cidrs = state.effective_proxy_cidrs();
+    if !cidrs.is_empty()
+        && let Some(axum::extract::ConnectInfo(peer)) = req
+            .extensions()
+            .get::<axum::extract::ConnectInfo<SocketAddr>>()
+    {
+        let allowed = cidrs.iter().any(|c| c.contains(&peer.ip()));
+        if !allowed {
+            tracing::warn!(
+                peer = %peer,
+                "rejected proxy identity header from non-allowlisted peer"
+            );
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": "peer not in trusted proxy CIDR allowlist" })),
+            )
+                .into_response();
+        }
+    }
+    next.run(req).await
+}
+
+/// Per-peer rate limiting for failed HTTP authentications: after `MAX_FAILURES` 401 responses
+/// within the window, the peer is blocked for `BLOCK` seconds (mitigates low-entropy token
+/// brute force).
+async fn auth_rate_limit_middleware(
+    State(state): State<AppState>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let peer = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<SocketAddr>>()
+        .map(|axum::extract::ConnectInfo(a)| a.ip());
+    let limiter = &state.auth_limiter;
+    if let Some(ip) = peer
+        && limiter.is_blocked(&ip)
+    {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            [("retry-after", "60")],
+            Json(json!({ "error": "too many failed authentication attempts; retry later" })),
+        )
+            .into_response();
+    }
+    let resp = next.run(req).await;
+    if let Some(ip) = peer {
+        if resp.status() == StatusCode::UNAUTHORIZED {
+            limiter.record_failure(&ip);
+        } else if resp.status().is_success() {
+            limiter.record_success(&ip);
+        }
+    }
+    resp
+}
+
 async fn health() -> impl IntoResponse {
-    Json(json!({ "ok": true, "service": "1pw-mcp" }))
+    Json(json!({ "ok": true, "service": "password-manager-mcp" }))
+}
+
+async fn api_accounts(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, Response> {
+    let auth_id = check_auth(&state, &headers).await?;
+    enforce_identity_scope(&auth_id, None, AccessMode::Metadata)?;
+    Ok(Json(
+        serde_json::to_value(state.broker.list_accounts().await).unwrap(),
+    ))
 }
 
 async fn ui_page() -> Response {
@@ -583,7 +796,7 @@ async fn api_rotate_field(
     enforce_identity_scope(&auth_id, body.vault.as_deref(), AccessMode::Write)?;
     let existing = state
         .broker
-        .get_item(&id, body.vault.as_deref())
+        .get_item_scoped(&id, body.vault.as_deref(), &auth_id.allowed_vaults)
         .await
         .map_err(map_err)?;
     let resolved_vault = state
@@ -649,7 +862,7 @@ async fn api_get_item(
     enforce_identity_scope(&auth_id, params.vault.as_deref(), mode)?;
     let mut item = state
         .broker
-        .get_item(&id, params.vault.as_deref())
+        .get_item_scoped(&id, params.vault.as_deref(), &auth_id.allowed_vaults)
         .await
         .map_err(map_err)?;
     let resolved_vault = state
@@ -695,7 +908,7 @@ async fn api_get_field(
     enforce_identity_scope(&auth_id, params.vault.as_deref(), AccessMode::ReadField)?;
     let item = state
         .broker
-        .get_item(&id, params.vault.as_deref())
+        .get_item_scoped(&id, params.vault.as_deref(), &auth_id.allowed_vaults)
         .await
         .map_err(map_err)?;
     let resolved_vault = state
@@ -740,7 +953,7 @@ async fn api_get_otp(
     enforce_identity_scope(&auth_id, params.vault.as_deref(), AccessMode::ReadField)?;
     let item = state
         .broker
-        .get_item(&id, params.vault.as_deref())
+        .get_item_scoped(&id, params.vault.as_deref(), &auth_id.allowed_vaults)
         .await
         .map_err(map_err)?;
     let resolved_vault = state
@@ -783,7 +996,7 @@ async fn api_get_note(
     enforce_identity_scope(&auth_id, params.vault.as_deref(), AccessMode::ReadField)?;
     let item = state
         .broker
-        .get_item(&id, params.vault.as_deref())
+        .get_item_scoped(&id, params.vault.as_deref(), &auth_id.allowed_vaults)
         .await
         .map_err(map_err)?;
     let resolved_vault = state
@@ -850,7 +1063,7 @@ async fn api_get_ssh_key(
     enforce_identity_scope(&auth_id, params.vault.as_deref(), mode)?;
     let item = state
         .broker
-        .get_item(&id, params.vault.as_deref())
+        .get_item_scoped(&id, params.vault.as_deref(), &auth_id.allowed_vaults)
         .await
         .map_err(map_err)?;
     let resolved_vault = state
@@ -883,13 +1096,24 @@ struct InjectResolveBody {
     uri: String,
 }
 
-/// Dedicated BlindInject endpoint for `1pw-mcp run --daemon ...` so blind-inject-only tokens
-/// never need `read_field` permission.
+/// Dedicated BlindInject endpoint for `password-manager-mcp run --daemon ...` so blind-inject-only tokens
+/// never need `read_field` permission — but ONLY over the local Unix domain socket (0600, same-user
+/// peer trust). Over TCP (`serve`) the endpoint requires `read_field` scope and authorizes under
+/// `read_field` policy rules, so blind-inject-only tokens can never extract raw secret values over
+/// the network. Requests without an explicit transport extension (bare `build_router` embedders)
+/// are treated as trusted-local for backward compatibility.
 async fn api_inject_resolve(
     State(state): State<AppState>,
+    transport: Option<axum::Extension<TransportKind>>,
     headers: HeaderMap,
     Json(body): Json<InjectResolveBody>,
 ) -> Result<Json<Value>, Response> {
+    let on_trusted_local = transport.as_ref().map(|t| t.0) != Some(TransportKind::Tcp);
+    let mode = if on_trusted_local {
+        AccessMode::BlindInject
+    } else {
+        AccessMode::ReadField
+    };
     let auth_id = check_auth(&state, &headers).await?;
     let caller = extract_caller_for(&headers, &auth_id);
     let lease = extract_lease_token(&headers);
@@ -897,7 +1121,7 @@ async fn api_inject_resolve(
         &state.broker,
         &body.uri,
         &caller,
-        AccessMode::BlindInject,
+        mode,
         lease.as_deref(),
         Some(&auth_id),
     )
@@ -1048,7 +1272,7 @@ fn callback_html_response(status: StatusCode, body_html: String) -> Response {
             ("cache-control", "no-store"),
         ],
         Html(format!(
-            "<!doctype html><html><head><meta charset=\"utf-8\"><title>1pw-mcp</title></head><body style=\"font-family:system-ui;background:#0d1117;color:#e6edf3;padding:32px;max-width:600px;margin:auto\">{body_html}</body></html>"
+            "<!doctype html><html><head><meta charset=\"utf-8\"><title>password-manager-mcp</title></head><body style=\"font-family:system-ui;background:#0d1117;color:#e6edf3;padding:32px;max-width:600px;margin:auto\">{body_html}</body></html>"
         )),
     )
         .into_response()
@@ -1107,7 +1331,7 @@ async fn api_approval_callback_get(
         "#238636"
     };
     let body = format!(
-        "<h2>Confirm 1pw-mcp Action</h2>{detail_html}<form method=\"POST\" action=\"/api/v1/approvals/{esc_id}/callback?decision={esc_dec}&amp;exp={}&amp;sig={esc_sig}\"><button type=\"submit\" style=\"background:{btn_color};color:#fff;border:0;padding:10px 18px;border-radius:6px;font-size:1rem;cursor:pointer\">Confirm: {label}</button></form>",
+        "<h2>Confirm password-manager-mcp Action</h2>{detail_html}<form method=\"POST\" action=\"/api/v1/approvals/{esc_id}/callback?decision={esc_dec}&amp;exp={}&amp;sig={esc_sig}\"><button type=\"submit\" style=\"background:{btn_color};color:#fff;border:0;padding:10px 18px;border-radius:6px;font-size:1rem;cursor:pointer\">Confirm: {label}</button></form>",
         q.exp
     );
     callback_html_response(StatusCode::OK, body)
@@ -1165,9 +1389,9 @@ async fn api_approval_callback_post(
     };
     let esc_id = html_escape(&id);
     let msg = if resolved {
-        format!("<h2>1pw-mcp request {esc_id}: {label}.</h2>")
+        format!("<h2>password-manager-mcp request {esc_id}: {label}.</h2>")
     } else {
-        format!("<h2>1pw-mcp request {esc_id} was already resolved or expired.</h2>")
+        format!("<h2>password-manager-mcp request {esc_id} was already resolved or expired.</h2>")
     };
     callback_html_response(status, msg)
 }
@@ -1228,11 +1452,14 @@ async fn mcp_http(
 }
 
 pub async fn serve(bind: SocketAddr, state: AppState) -> std::io::Result<()> {
+    disable_core_dumps();
     let broker_for_shutdown = state.broker.clone();
-    let app = build_router(state);
+    let app = build_router(state)
+        .layer(axum::Extension(TransportKind::Tcp))
+        .into_make_service_with_connect_info::<SocketAddr>();
     let listener = tokio::net::TcpListener::bind(bind).await?;
     tracing::info!(
-        "1pw-mcp self-hosted HTTP + MCP server listening on http://{bind} (UI: http://{bind}/ui)"
+        "password-manager-mcp self-hosted HTTP + MCP server listening on http://{bind} (UI: http://{bind}/ui)"
     );
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
@@ -1243,9 +1470,29 @@ pub async fn serve(bind: SocketAddr, state: AppState) -> std::io::Result<()> {
         .await
 }
 
+/// Best-effort process hardening: disable core dumps and (on macOS) forbid debugger attach so
+/// crash dumps and trace attachments cannot spill master keys.
+fn disable_core_dumps() {
+    #[cfg(unix)]
+    {
+        unsafe {
+            let rl = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            libc::setrlimit(libc::RLIMIT_CORE, &rl);
+        }
+        #[cfg(target_os = "macos")]
+        unsafe {
+            libc::ptrace(libc::PT_DENY_ATTACH, 0, std::ptr::null_mut(), 0);
+        }
+    }
+}
+
 /// Serve the HTTP + MCP API over a local Unix Domain Socket with `0600` permissions (zero network exposure).
 #[cfg(unix)]
 pub async fn serve_uds(socket_path: &std::path::Path, state: AppState) -> std::io::Result<()> {
+    disable_core_dumps();
     use std::os::unix::fs::PermissionsExt;
     if let Some(parent) = socket_path.parent()
         && !parent.as_os_str().is_empty()
@@ -1255,6 +1502,10 @@ pub async fn serve_uds(socket_path: &std::path::Path, state: AppState) -> std::i
             let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
         }
     }
+    // Eliminate the bind->chmod window: restrict default mode before creating the socket file.
+    unsafe {
+        libc::umask(0o077);
+    }
     if socket_path.exists() {
         let _ = std::fs::remove_file(socket_path);
     }
@@ -1262,9 +1513,9 @@ pub async fn serve_uds(socket_path: &std::path::Path, state: AppState) -> std::i
     std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))?;
     let broker_for_shutdown = state.broker.clone();
     let cleanup_path = socket_path.to_path_buf();
-    let app = build_router(state);
+    let app = build_router(state).layer(axum::Extension(TransportKind::Uds));
     tracing::info!(
-        "1pw-mcp listening on Unix domain socket {} (mode 0600)",
+        "password-manager-mcp listening on Unix domain socket {} (mode 0600)",
         socket_path.display()
     );
     let res = axum::serve(listener, app)

@@ -74,8 +74,10 @@ pub struct SymmetricJwk {
     pub alg: Option<String>,
 }
 
+use zeroize::{Zeroize, ZeroizeOnDrop};
+
 /// RSA Private JWK (`kty: "RSA"`).
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct RsaPrivateJwk {
     pub kty: String,
     pub kid: String,

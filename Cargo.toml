@@ -1,33 +1,38 @@
 [package]
-name = "onepw-mcp"
-version = "0.3.1"
+name = "password-manager-mcp"
+version = "0.4.0"
 edition = "2024"
-description = "Unofficial self-hosted 1Password (B5 / 2SKD / SRP-4096) client with CLI, MCP stdio, and MCP HTTP"
+description = "Unofficial self-hosted generic password manager client and MCP secret broker supporting 1Password (B5 / 2SKD / SRP-4096) and Bitwarden (official cloud & self-hosted / Vaultwarden) with multi-account support"
 license = "MIT"
-repository = "https://github.com/hongkongkiwi-ai-lab/1pw-mcp-unofficial"
-homepage = "https://github.com/hongkongkiwi-ai-lab/1pw-mcp-unofficial"
+repository = "https://github.com/hongkongkiwi-ai-lab/password-manager-mcp"
+homepage = "https://github.com/hongkongkiwi-ai-lab/password-manager-mcp"
 readme = "README.md"
-keywords = ["1password", "mcp", "secrets", "srp", "cli"]
+keywords = ["password-manager", "1password", "bitwarden", "vaultwarden", "mcp"]
 categories = ["command-line-utilities", "cryptography"]
 
 [lib]
-name = "onepw_mcp"
+name = "password_manager_mcp"
 path = "src/lib.rs"
 
 [[bin]]
-name = "1pw-mcp"
+name = "password-manager-mcp"
 path = "src/main.rs"
 
 [dependencies]
+aes = "0.8"
 aes-gcm = "0.10"
 anyhow = "1.0"
+argon2 = "0.5"
 axum = "0.8"
 base64 = "0.22"
+cbc = { version = "0.1", features = ["alloc"] }
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4.5", features = ["derive", "env"] }
+clap_complete = "4.5"
 hex = "0.4"
 hkdf = "0.12"
 hmac = "0.12"
+ipnet = "2.10"
 num-bigint = { version = "0.4", features = ["rand"] }
 pbkdf2 = { version = "0.12", features = ["hmac"] }
 rand = "0.8"
@@ -46,3 +51,6 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 unicode-normalization = "0.1"
 uuid = { version = "1.12", features = ["v4"] }
 zeroize = { version = "1.8", features = ["derive"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

@@ -60,8 +60,11 @@ impl AccountUnlockKey {
     /// Derive the 32-byte 2SKD key for a given salt (`p2s`) and iteration count (`p2c`).
     /// Used both for unlocking the master keyset (`encryptedBy == "mp"`) and for SRP `x`.
     pub fn derive(&self, salt: &[u8], iterations: u32) -> Result<DerivedKey> {
-        if iterations == 0 {
-            return Err(OpError::Crypto("PBKDF2 iterations must be > 0".into()));
+        const MAX_PBKDF2_ITERATIONS: u32 = 10_000_000;
+        if iterations == 0 || iterations > MAX_PBKDF2_ITERATIONS {
+            return Err(OpError::Crypto(format!(
+                "PBKDF2 iterations must be in 1..={MAX_PBKDF2_ITERATIONS}"
+            )));
         }
 
         // Step 1: HKDF-SHA256(salt = email, ikm = salt, info = "PBES2g-HS256")

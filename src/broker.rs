@@ -1,10 +1,12 @@
+use crate::accounts::{AccountSummary, ProviderKind};
 use crate::crypto::auk::AccountUnlockKey;
 use crate::crypto::keyset::Keyring;
 use crate::error::{OpError, Result};
-use crate::policy::PolicyEngine;
+use crate::policy::{PolicyEngine, glob_match_ci};
 use crate::protocol::b5::{
     B5Client, DecryptedItem, DecryptedVault, EncryptedItem, decrypt_item, decrypt_vault,
 };
+use crate::protocol::bitwarden::{BitwardenClient, BitwardenSnapshot};
 use crate::store::EncryptedSnapshot;
 use chrono::Utc;
 use rand::Rng;
@@ -40,7 +42,9 @@ pub struct BrokerStatus {
 
 struct UnlockedState {
     source: String,
-    keyring: Keyring,
+    account_name: String,
+    provider: ProviderKind,
+    keyring: Option<Keyring>,
     vaults: HashMap<String, DecryptedVault>,
     items: HashMap<String, DecryptedItem>,
     snapshot: Option<EncryptedSnapshot>,
@@ -51,6 +55,7 @@ struct UnlockedState {
 impl Drop for UnlockedState {
     fn drop(&mut self) {
         self.source.zeroize();
+        self.account_name.zeroize();
         for v in self.vaults.values_mut() {
             v.name.zeroize();
             v.description.zeroize();
@@ -81,10 +86,12 @@ pub fn zeroize_json_value(v: &mut Value) {
     }
 }
 
-/// Self-hosted in-memory secret broker with TTL, vault allowlist, and zeroize-on-lock.
+/// Self-hosted in-memory multi-account secret broker supporting 1Password B5 and Bitwarden
+/// (official cloud + self-hosted / Vaultwarden) with TTL, vault allowlist, and zeroize-on-lock.
 #[derive(Clone)]
 pub struct VaultBroker {
     inner: Arc<RwLock<Option<UnlockedState>>>,
+    accounts: Arc<RwLock<HashMap<String, UnlockedState>>>,
     allowed_vaults: Arc<HashSet<String>>,
     allowed_vaults_lower: Arc<HashSet<String>>,
     session_ttl: Option<Duration>,
@@ -108,6 +115,7 @@ impl VaultBroker {
         let lower: HashSet<String> = allowed_vaults.iter().map(|v| v.to_lowercase()).collect();
         Self {
             inner: Arc::new(RwLock::new(None)),
+            accounts: Arc::new(RwLock::new(HashMap::new())),
             allowed_vaults: Arc::new(allowed_vaults.into_iter().collect()),
             allowed_vaults_lower: Arc::new(lower),
             session_ttl,
@@ -166,18 +174,221 @@ impl VaultBroker {
         }
 
         let expires_at = self.session_ttl.map(|ttl| Instant::now() + ttl);
-        let mut guard = self.inner.write().await;
-        *guard = Some(UnlockedState {
-            source: source_label.into(),
-            keyring,
+        let source_str = source_label.into();
+        let account_name = "default".to_string();
+        let unlocked = UnlockedState {
+            source: source_str.clone(),
+            account_name: account_name.clone(),
+            provider: ProviderKind::OnePassword,
+            keyring: Some(keyring),
             vaults,
             items,
             snapshot: Some(snapshot.clone()),
             snapshot_path,
             expires_at,
-        });
+        };
+        let mut guard = self.inner.write().await;
+        *guard = Some(unlocked);
         drop(guard);
         Ok(self.status().await)
+    }
+
+    /// Unlock a named Bitwarden (official cloud or self-hosted / Vaultwarden) account from a snapshot file.
+    pub async fn unlock_bitwarden_snapshot(
+        &self,
+        account_name: &str,
+        email: &str,
+        password: &str,
+        snapshot: &BitwardenSnapshot,
+        source_label: impl Into<String>,
+    ) -> Result<AccountSummary> {
+        let keyring = snapshot.unlock(password)?;
+        let (vaults_vec, items_vec) = snapshot.decrypt_all(&keyring, account_name)?;
+        let mut vaults = HashMap::new();
+        for v in vaults_vec {
+            if self.is_vault_allowed(&v) {
+                vaults.insert(v.uuid.clone(), v);
+            }
+        }
+        let mut items = HashMap::new();
+        for it in items_vec {
+            if vaults.contains_key(&it.vault_uuid) {
+                items.insert(it.uuid.clone(), it);
+            }
+        }
+        let expires_at = self.session_ttl.map(|ttl| Instant::now() + ttl);
+        let source = source_label.into();
+        let summary = AccountSummary {
+            name: account_name.to_string(),
+            provider: ProviderKind::Bitwarden.to_string(),
+            unlocked: true,
+            email: Some(email.to_string()),
+            server_url: Some(snapshot.server_url.clone()),
+            source: Some(source.clone()),
+            vault_count: vaults.len(),
+            item_count: items.len(),
+            expires_in_secs: self.session_ttl.map(|d| d.as_secs()),
+            is_default: false,
+        };
+        let state = UnlockedState {
+            source,
+            account_name: account_name.to_string(),
+            provider: ProviderKind::Bitwarden,
+            keyring: None,
+            vaults,
+            items,
+            snapshot: None,
+            snapshot_path: None,
+            expires_at,
+        };
+        let mut accts = self.accounts.write().await;
+        accts.insert(account_name.to_string(), state);
+        Ok(summary)
+    }
+
+    /// Unlock a named Bitwarden (official cloud or self-hosted / Vaultwarden) account via live API.
+    pub async fn unlock_bitwarden_live(
+        &self,
+        account_name: &str,
+        server_url: Option<&str>,
+        email: &str,
+        password: &str,
+        two_factor_provider: Option<&str>,
+        two_factor_token: Option<&str>,
+    ) -> Result<(AccountSummary, BitwardenSnapshot)> {
+        let endpoints =
+            crate::protocol::bitwarden::BitwardenEndpoints::resolve(server_url, None, None);
+        let mut client = BitwardenClient::new(endpoints.clone());
+        let kdf = client.prelogin(email).await?;
+        let device_id = uuid::Uuid::new_v4().to_string();
+        client
+            .login_password(
+                email,
+                password,
+                &kdf,
+                &device_id,
+                two_factor_provider,
+                two_factor_token,
+            )
+            .await?;
+        let snap = client.sync_snapshot(email, kdf).await?;
+        let summary = self
+            .unlock_bitwarden_snapshot(
+                account_name,
+                email,
+                password,
+                &snap,
+                format!("bw:{}", endpoints.server_url),
+            )
+            .await?;
+        Ok((summary, snap))
+    }
+
+    /// Unlock a named 1Password B5 account from an encrypted snapshot.
+    pub async fn unlock_1p_account_snapshot(
+        &self,
+        account_name: &str,
+        auk: &AccountUnlockKey,
+        snapshot: &EncryptedSnapshot,
+        source_label: impl Into<String>,
+        snapshot_path: Option<PathBuf>,
+    ) -> Result<AccountSummary> {
+        let mut keyring = Keyring::unlock_keysets(auk, &snapshot.keysets)?;
+        let mut vaults = HashMap::new();
+        for v in &snapshot.vaults {
+            if let Ok(mut dv) = decrypt_vault(&mut keyring, v)
+                && self.is_vault_allowed(&dv)
+            {
+                dv.account = Some(account_name.to_string());
+                dv.provider = Some("1password".into());
+                vaults.insert(dv.uuid.clone(), dv);
+            }
+        }
+        let mut items = HashMap::new();
+        for it in &snapshot.items {
+            if vaults.contains_key(&it.vault_uuid)
+                && let Ok(mut di) = decrypt_item(&keyring, it)
+            {
+                di.account = Some(account_name.to_string());
+                di.provider = Some("1password".into());
+                items.insert(di.uuid.clone(), di);
+            }
+        }
+        let expires_at = self.session_ttl.map(|ttl| Instant::now() + ttl);
+        let source = source_label.into();
+        let summary = AccountSummary {
+            name: account_name.to_string(),
+            provider: ProviderKind::OnePassword.to_string(),
+            unlocked: true,
+            email: None,
+            server_url: None,
+            source: Some(source.clone()),
+            vault_count: vaults.len(),
+            item_count: items.len(),
+            expires_in_secs: self.session_ttl.map(|d| d.as_secs()),
+            is_default: false,
+        };
+        let state = UnlockedState {
+            source,
+            account_name: account_name.to_string(),
+            provider: ProviderKind::OnePassword,
+            keyring: Some(keyring),
+            vaults,
+            items,
+            snapshot: Some(snapshot.clone()),
+            snapshot_path,
+            expires_at,
+        };
+        let mut accts = self.accounts.write().await;
+        accts.insert(account_name.to_string(), state);
+        Ok(summary)
+    }
+
+    /// List summaries of all unlocked accounts (both primary default and named multi-account backends).
+    pub async fn list_accounts(&self) -> Vec<AccountSummary> {
+        self.evict_if_expired().await;
+        let mut out = Vec::new();
+        let guard = self.inner.read().await;
+        if let Some(st) = &*guard {
+            out.push(AccountSummary {
+                name: st.account_name.clone(),
+                provider: st.provider.to_string(),
+                unlocked: true,
+                email: None,
+                server_url: None,
+                source: Some(st.source.clone()),
+                vault_count: st.vaults.len(),
+                item_count: st.items.len(),
+                expires_in_secs: st
+                    .expires_at
+                    .map(|exp| exp.saturating_duration_since(Instant::now()).as_secs()),
+                is_default: true,
+            });
+        }
+        drop(guard);
+        let accts = self.accounts.read().await;
+        for (name, st) in accts.iter() {
+            out.push(AccountSummary {
+                name: name.clone(),
+                provider: st.provider.to_string(),
+                unlocked: true,
+                email: None,
+                server_url: None,
+                source: Some(st.source.clone()),
+                vault_count: st.vaults.len(),
+                item_count: st.items.len(),
+                expires_in_secs: st
+                    .expires_at
+                    .map(|exp| exp.saturating_duration_since(Instant::now()).as_secs()),
+                is_default: false,
+            });
+        }
+        out.sort_by(|a, b| {
+            b.is_default
+                .cmp(&a.is_default)
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        out
     }
 
     /// Authenticate against a live 1Password B5 server, unlock keysets, and cache decrypted vaults/items.
@@ -223,33 +434,65 @@ impl VaultBroker {
         let mut guard = self.inner.write().await;
         *guard = None;
         drop(guard);
+        let mut accts = self.accounts.write().await;
+        accts.clear();
+        drop(accts);
         self.policy.on_broker_lock(caller).await;
     }
 
     /// Resolve a vault UUID to its human-readable vault name (for policy rule matching & audit logs).
     pub async fn vault_name_for_uuid(&self, vault_uuid: &str) -> Option<String> {
         let guard = self.inner.read().await;
-        guard
+        if let Some(name) = guard
             .as_ref()
             .and_then(|st| st.vaults.get(vault_uuid).map(|v| v.name.clone()))
+        {
+            return Some(name);
+        }
+        drop(guard);
+        let accts = self.accounts.read().await;
+        for st in accts.values() {
+            if let Some(v) = st.vaults.get(vault_uuid) {
+                return Some(v.name.clone());
+            }
+        }
+        None
     }
 
     pub async fn status(&self) -> BrokerStatus {
         self.evict_if_expired().await;
         let guard = self.inner.read().await;
+        let accts = self.accounts.read().await;
         let mut allowed_vaults: Vec<String> = self.allowed_vaults.iter().cloned().collect();
         allowed_vaults.sort();
+
+        let extra_vaults: usize = accts.values().map(|s| s.vaults.len()).sum();
+        let extra_items: usize = accts.values().map(|s| s.items.len()).sum();
+
         match &*guard {
             Some(st) => BrokerStatus {
                 unlocked: true,
                 source: Some(st.source.clone()),
-                vault_count: st.vaults.len(),
-                item_count: st.items.len(),
+                vault_count: st.vaults.len() + extra_vaults,
+                item_count: st.items.len() + extra_items,
                 expires_in_secs: st
                     .expires_at
                     .map(|exp| exp.saturating_duration_since(Instant::now()).as_secs()),
                 allowed_vaults,
             },
+            None if !accts.is_empty() => {
+                let first = accts.values().next().unwrap();
+                BrokerStatus {
+                    unlocked: true,
+                    source: Some(format!("multi-account ({} unlocked)", accts.len())),
+                    vault_count: extra_vaults,
+                    item_count: extra_items,
+                    expires_in_secs: first
+                        .expires_at
+                        .map(|exp| exp.saturating_duration_since(Instant::now()).as_secs()),
+                    allowed_vaults,
+                }
+            }
             None => BrokerStatus {
                 unlocked: false,
                 source: None,
@@ -262,38 +505,80 @@ impl VaultBroker {
     }
 
     pub async fn list_vaults(&self) -> Result<Vec<DecryptedVault>> {
+        self.list_vaults_for_account(None).await
+    }
+
+    pub async fn list_vaults_for_account(
+        &self,
+        account_filter: Option<&str>,
+    ) -> Result<Vec<DecryptedVault>> {
         self.evict_if_expired().await;
         let guard = self.inner.read().await;
-        let st = guard.as_ref().ok_or(OpError::Locked)?;
-        let mut list: Vec<_> = st.vaults.values().cloned().collect();
-        list.sort_by(|a, b| a.name.cmp(&b.name));
+        let accts = self.accounts.read().await;
+        if guard.is_none() && accts.is_empty() {
+            return Err(OpError::Locked);
+        }
+        let mut list = Vec::new();
+        if let Some(st) = &*guard
+            && account_filter.is_none_or(|a| a.eq_ignore_ascii_case(&st.account_name))
+        {
+            list.extend(st.vaults.values().cloned());
+        }
+        for (name, st) in accts.iter() {
+            if account_filter.is_none_or(|a| a.eq_ignore_ascii_case(name)) {
+                list.extend(st.vaults.values().cloned());
+            }
+        }
+        list.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.account.cmp(&b.account)));
         Ok(list)
     }
 
     pub async fn list_items(&self, vault_filter: Option<&str>) -> Result<Vec<DecryptedItem>> {
+        self.list_items_for_account(None, vault_filter).await
+    }
+
+    pub async fn list_items_for_account(
+        &self,
+        account_filter: Option<&str>,
+        vault_filter: Option<&str>,
+    ) -> Result<Vec<DecryptedItem>> {
         self.evict_if_expired().await;
         let guard = self.inner.read().await;
-        let st = guard.as_ref().ok_or(OpError::Locked)?;
+        let accts = self.accounts.read().await;
+        if guard.is_none() && accts.is_empty() {
+            return Err(OpError::Locked);
+        }
 
-        let target_vault_uuid = match vault_filter {
-            Some(vf) => st
-                .vaults
-                .values()
-                .find(|v| v.uuid == vf || v.name.eq_ignore_ascii_case(vf))
-                .map(|v| v.uuid.clone()),
-            None => None,
+        let collect_from = |st: &UnlockedState, out: &mut Vec<DecryptedItem>| {
+            let target_vault_uuid = vault_filter.and_then(|vf| {
+                st.vaults
+                    .values()
+                    .find(|v| v.uuid == vf || v.name.eq_ignore_ascii_case(vf))
+                    .map(|v| v.uuid.clone())
+            });
+            for it in st.items.values() {
+                let keep = match (&vault_filter, &target_vault_uuid) {
+                    (Some(_), Some(vu)) => &it.vault_uuid == vu,
+                    (Some(_), None) => false,
+                    (None, _) => true,
+                };
+                if keep {
+                    out.push(it.clone());
+                }
+            }
         };
 
-        let mut list: Vec<_> = st
-            .items
-            .values()
-            .filter(|it| match (&vault_filter, &target_vault_uuid) {
-                (Some(_), Some(vu)) => &it.vault_uuid == vu,
-                (Some(_), None) => false,
-                (None, _) => true,
-            })
-            .cloned()
-            .collect();
+        let mut list = Vec::new();
+        if let Some(st) = &*guard
+            && account_filter.is_none_or(|a| a.eq_ignore_ascii_case(&st.account_name))
+        {
+            collect_from(st, &mut list);
+        }
+        for (name, st) in accts.iter() {
+            if account_filter.is_none_or(|a| a.eq_ignore_ascii_case(name)) {
+                collect_from(st, &mut list);
+            }
+        }
         list.sort_by(|a, b| a.title.cmp(&b.title).then_with(|| a.uuid.cmp(&b.uuid)));
         Ok(list)
     }
@@ -303,12 +588,41 @@ impl VaultBroker {
         id_or_title: &str,
         vault_filter: Option<&str>,
     ) -> Result<DecryptedItem> {
+        self.get_item_scoped(id_or_title, vault_filter, &[]).await
+    }
+
+    /// Identity-scoped lookup: candidates are restricted to the caller's allowed vaults
+    /// (names, UUIDs, or globs) BEFORE matching, so unauthorized vaults are indistinguishable
+    /// from missing items (no cross-vault existence oracle). Empty `allowed` means unrestricted.
+    pub async fn get_item_scoped(
+        &self,
+        id_or_title: &str,
+        vault_filter: Option<&str>,
+        allowed_vaults: &[String],
+    ) -> Result<DecryptedItem> {
         let items = self.list_items(vault_filter).await?;
+        let filtered: Vec<DecryptedItem> = if allowed_vaults.is_empty() {
+            items
+        } else {
+            let mut out = Vec::new();
+            for it in items {
+                let name = self.vault_name_for_uuid(&it.vault_uuid).await;
+                let ok = allowed_vaults.iter().any(|p| {
+                    p == "*" || glob_match_ci(p, &it.vault_uuid) || {
+                        name.as_deref().is_some_and(|n| glob_match_ci(p, n))
+                    }
+                });
+                if ok {
+                    out.push(it);
+                }
+            }
+            out
+        };
         // Exact UUID match always wins unambiguously
-        if let Some(exact) = items.iter().find(|it| it.uuid == id_or_title) {
+        if let Some(exact) = filtered.iter().find(|it| it.uuid == id_or_title) {
             return Ok(exact.clone());
         }
-        let matches: Vec<_> = items
+        let matches: Vec<_> = filtered
             .into_iter()
             .filter(|it| it.title.eq_ignore_ascii_case(id_or_title))
             .collect();
@@ -434,12 +748,13 @@ impl VaultBroker {
             details["notesPlain"] = Value::String(n);
         }
 
+        let keyring = st.keyring.as_ref().ok_or_else(|| {
+            OpError::Protocol("write operations require an active 1Password B5 keyring".into())
+        })?;
         let enc_overview =
-            st.keyring
-                .encrypt_sym(&vault.uuid, "b5+jwk+json", &serde_json::to_vec(&overview)?)?;
+            keyring.encrypt_sym(&vault.uuid, "b5+jwk+json", &serde_json::to_vec(&overview)?)?;
         let enc_details =
-            st.keyring
-                .encrypt_sym(&vault.uuid, "b5+jwk+json", &serde_json::to_vec(&details)?)?;
+            keyring.encrypt_sym(&vault.uuid, "b5+jwk+json", &serde_json::to_vec(&details)?)?;
 
         let enc_item = EncryptedItem {
             uuid: item_uuid.clone(),
@@ -455,6 +770,8 @@ impl VaultBroker {
             title: title.to_string(),
             overview,
             details,
+            account: Some(st.account_name.clone()),
+            provider: Some(st.provider.as_str().to_string()),
         };
 
         st.items.insert(item_uuid, decrypted.clone());
@@ -586,12 +903,15 @@ impl VaultBroker {
         }
 
         let updated_item = item.clone();
-        let enc_overview = st.keyring.encrypt_sym(
+        let keyring = st.keyring.as_ref().ok_or_else(|| {
+            OpError::Protocol("rotate requires an active 1Password B5 keyring".into())
+        })?;
+        let enc_overview = keyring.encrypt_sym(
             &updated_item.vault_uuid,
             "b5+jwk+json",
             &serde_json::to_vec(&updated_item.overview)?,
         )?;
-        let enc_details = st.keyring.encrypt_sym(
+        let enc_details = keyring.encrypt_sym(
             &updated_item.vault_uuid,
             "b5+jwk+json",
             &serde_json::to_vec(&updated_item.details)?,
@@ -655,11 +975,47 @@ fn json_contains_text(v: &Value, query_lower: &str) -> bool {
     }
 }
 
-fn generate_random_secret(len: usize) -> String {
-    const CHARSET: &[u8] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!@#$%^&*()-_=+";
+/// Generate a cryptographically strong password using a customizable recipe.
+pub fn generate_password(
+    length: usize,
+    uppercase: bool,
+    lowercase: bool,
+    digits: bool,
+    symbols: bool,
+) -> String {
+    let mut alphabet = String::new();
+    if uppercase {
+        alphabet.push_str("ABCDEFGHIJKLMNOPQRSTUVWXYZ");
+    }
+    if lowercase {
+        alphabet.push_str("abcdefghijklmnopqrstuvwxyz");
+    }
+    if digits {
+        alphabet.push_str("0123456789");
+    }
+    if symbols {
+        alphabet.push_str("!@#$%^&*()-_=+");
+    }
+    if alphabet.is_empty() {
+        alphabet.push_str("abcdefghijklmnopqrstuvwxyz0123456789");
+    }
+    let bytes = alphabet.as_bytes();
+    let len = length.clamp(8, 256);
     let mut rng = rand::thread_rng();
     (0..len)
-        .map(|_| CHARSET[rng.gen_range(0..CHARSET.len())] as char)
+        .map(|_| bytes[rng.gen_range(0..bytes.len())] as char)
         .collect()
+}
+
+/// Generate a cryptographically strong numeric PIN.
+pub fn generate_pin(digits: usize) -> String {
+    let len = digits.clamp(4, 16);
+    let mut rng = rand::thread_rng();
+    (0..len)
+        .map(|_| (b'0' + rng.gen_range(0..10)) as char)
+        .collect()
+}
+
+fn generate_random_secret(len: usize) -> String {
+    generate_password(len, true, true, true, true)
 }

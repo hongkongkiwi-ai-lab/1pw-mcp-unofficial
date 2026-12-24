@@ -2,8 +2,8 @@ use crate::error::{OpError, Result};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-pub const LAUNCHD_LABEL: &str = "io.hongkongkiwi.1pw-mcp";
-pub const SYSTEMD_UNIT: &str = "1pw-mcp.service";
+pub const LAUNCHD_LABEL: &str = "io.hongkongkiwi.password-manager-mcp";
+pub const SYSTEMD_UNIT: &str = "password-manager-mcp.service";
 
 /// Configuration for generating a macOS launchd LaunchAgent or Linux systemd user service.
 #[derive(Clone, Debug)]
@@ -13,6 +13,7 @@ pub struct ServiceConfig {
     pub email: String,
     pub policy: Option<PathBuf>,
     pub audit_log: Option<PathBuf>,
+    pub revocation_file: Option<PathBuf>,
     pub socket: Option<PathBuf>,
     pub bind: Option<String>,
     pub allow_vaults: Vec<String>,
@@ -32,6 +33,10 @@ impl ServiceConfig {
                 .is_some_and(|p| bad(&p.display().to_string()))
             || self
                 .audit_log
+                .as_ref()
+                .is_some_and(|p| bad(&p.display().to_string()))
+            || self
+                .revocation_file
                 .as_ref()
                 .is_some_and(|p| bad(&p.display().to_string()))
             || self
@@ -68,6 +73,10 @@ impl ServiceConfig {
         if let Some(ref a) = self.audit_log {
             args.push("--audit-log".to_string());
             args.push(a.display().to_string());
+        }
+        if let Some(ref r) = self.revocation_file {
+            args.push("--revocation-file".to_string());
+            args.push(r.display().to_string());
         }
         if let Some(ref s) = self.socket {
             args.push("--socket".to_string());
@@ -146,7 +155,7 @@ pub fn render_systemd_unit(cfg: &ServiceConfig) -> String {
         .join(" ");
     format!(
         r#"[Unit]
-Description=1pw-mcp self-hosted 1Password secret broker daemon
+Description=password-manager-mcp self-hosted secret broker daemon
 After=network.target
 
 [Service]
@@ -201,7 +210,7 @@ pub fn install_service(cfg: &ServiceConfig, dry_run: bool) -> Result<(PathBuf, S
             let log_path = PathBuf::from(home)
                 .join("Library")
                 .join("Logs")
-                .join("1pw-mcp.log");
+                .join("password-manager-mcp.log");
             render_launchd_plist(cfg, &log_path)
         }
         #[cfg(not(target_os = "macos"))]
@@ -364,11 +373,12 @@ mod tests {
     #[test]
     fn renders_launchd_and_systemd_configs() {
         let cfg = ServiceConfig {
-            binary_path: "/usr/local/bin/1pw-mcp".into(),
+            binary_path: "/usr/local/bin/password-manager-mcp".into(),
             snapshot: PathBuf::from("/var/lib/1pw/vault.1pw.json"),
             email: "dev@example.com".into(),
             policy: Some(PathBuf::from("/etc/1pw/policy.toml")),
             audit_log: Some(PathBuf::from("/var/log/1pw-audit.jsonl")),
+            revocation_file: Some(PathBuf::from("/var/lib/1pw/revoked-jtis.json")),
             socket: Some(PathBuf::from("/tmp/1pw-mcp.sock")),
             bind: None,
             allow_vaults: vec!["Dev-Agents".into()],
@@ -382,7 +392,7 @@ mod tests {
         assert!(plist.contains("<integer>63</integer>"));
 
         let unit = render_systemd_unit(&cfg);
-        assert!(unit.contains("ExecStart=\"/usr/local/bin/1pw-mcp\" \"serve\""));
+        assert!(unit.contains("ExecStart=\"/usr/local/bin/password-manager-mcp\" \"serve\""));
         assert!(unit.contains("UMask=0077"));
         assert!(unit.contains("NoNewPrivileges=true"));
     }

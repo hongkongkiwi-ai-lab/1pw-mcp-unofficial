@@ -1,27 +1,29 @@
 use anyhow::{Context, Result, bail};
-use clap::{Args, Parser, Subcommand};
-use onepw_mcp::audit::{AuditLogger, read_audit_tail, verify_audit_log};
-use onepw_mcp::auth::{
+use clap::{Args, CommandFactory, Parser, Subcommand};
+use password_manager_mcp::audit::{AuditLogger, read_audit_tail, verify_audit_log};
+use password_manager_mcp::auth::{
     CredentialSlot, DEFAULT_KEYCHAIN_SERVICE, SecretResolutionInput, keychain_delete, keychain_get,
     keychain_set, read_hidden_tty_prompt, resolve_secret, sha256_hex,
 };
-use onepw_mcp::broker::{NewFieldSpec, VaultBroker, item_tags};
-use onepw_mcp::client::{DaemonClient, percent_encode};
-use onepw_mcp::crypto::auk::AccountUnlockKey;
-use onepw_mcp::crypto::secret_key::SecretKey;
-use onepw_mcp::mcp::{
+use password_manager_mcp::broker::{NewFieldSpec, VaultBroker, item_tags};
+use password_manager_mcp::client::{DaemonClient, percent_encode};
+use password_manager_mcp::crypto::auk::AccountUnlockKey;
+use password_manager_mcp::crypto::secret_key::SecretKey;
+use password_manager_mcp::mcp::{
     extract_field, extract_note, extract_ssh_key_info, item_summary, redact_concealed,
     resolve_op_uri_with_context, run_stdio,
 };
-use onepw_mcp::otp::generate_totp_for_item;
-use onepw_mcp::policy::{
+use password_manager_mcp::otp::generate_totp_for_item;
+use password_manager_mcp::policy::{
     AccessMode, ApprovalMode, AuthzRequest, PolicyConfig, PolicyEngine, mint_capability_token,
 };
-use onepw_mcp::risk::GuardrailProfile;
-use onepw_mcp::server::{AppState, serve};
-use onepw_mcp::service::{ServiceConfig, install_service, service_status, uninstall_service};
-use onepw_mcp::store::EncryptedSnapshot;
-use onepw_mcp::tray::run_tray;
+use password_manager_mcp::risk::GuardrailProfile;
+use password_manager_mcp::server::{AppState, serve};
+use password_manager_mcp::service::{
+    ServiceConfig, install_service, service_status, uninstall_service,
+};
+use password_manager_mcp::store::EncryptedSnapshot;
+use password_manager_mcp::tray::run_tray;
 use rand::RngCore;
 use serde_json::json;
 use std::net::SocketAddr;
@@ -31,13 +33,18 @@ use zeroize::Zeroizing;
 
 #[derive(Parser)]
 #[command(
-    name = "1pw-mcp",
+    name = "password-manager-mcp",
     version,
-    about = "Unofficial self-hosted 1Password (B5 / 2SKD / SRP-4096) client with multi-source auth, OS keychain/Touch ID, tiered policy, session leases, webhooks, CLI, MCP stdio, and HTTP/UDS server"
+    about = "Generic self-hosted password manager (1Password B5 + Bitwarden official & self-hosted/Vaultwarden) MCP secret broker with multi-account support, tiered policy, session leases, webhooks, CLI, MCP stdio, and HTTP/UDS server"
 )]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
+}
+
+/// Per-user state directory (`~/.password-manager-mcp`) for daemon sockets and revocation files.
+fn default_state_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".password-manager-mcp"))
 }
 
 #[derive(Args, Clone)]
@@ -111,6 +118,9 @@ struct UnlockArgs {
     /// Path to append-only hash-chained JSONL audit log
     #[arg(long, env = "OP1_AUDIT_LOG")]
     audit_log: Option<PathBuf>,
+    /// Path persisting revoked capability-token JTIs (survives daemon restarts)
+    #[arg(long, env = "OP1_REVOCATION_FILE")]
+    revocation_file: Option<PathBuf>,
     /// Signed capability lease token for non-interactive unattended runs
     #[arg(long, env = "OP1_LEASE")]
     lease: Option<String>,
@@ -216,6 +226,10 @@ impl UnlockArgs {
             None => AuditLogger::in_memory(),
         };
         let lease_secret = self.resolve_lease_secret()?;
+        // Persist revoked capability-token JTIs across daemon restarts (RAM-only when unset).
+        if let Some(ref path) = self.revocation_file {
+            cfg.revocation_file = Some(path.clone());
+        }
         Ok(PolicyEngine::new(cfg, audit, lease_secret))
     }
 }
@@ -311,9 +325,55 @@ enum Commands {
     Run {
         #[command(flatten)]
         unlock: UnlockArgs,
+        /// Load a .env-style template file; values containing `{{op://...}}` or bare `op://` URIs are resolved before exec
+        #[arg(long, env = "OP1_ENV_FILE")]
+        env_file: Option<PathBuf>,
+        /// Pipe child stdout/stderr through secret redaction (default on; disables raw TTY passthrough)
+        #[arg(long, default_value_t = true)]
+        mask_output: bool,
+        /// Disable output masking (raw inherited stdio)
+        #[arg(long, conflicts_with = "mask_output", default_value_t = false)]
+        no_mask: bool,
         /// Command and arguments to execute with resolved secrets in environment
         #[arg(last = true, required = true)]
         command: Vec<String>,
+    },
+    /// Render a template file, resolving every `{{op://vault/item/field}}` reference, atomically written 0600
+    Inject {
+        #[command(flatten)]
+        unlock: UnlockArgs,
+        /// Template file containing `{{op://vault/item/field}}` references
+        #[arg(long, env = "OP1_TEMPLATE")]
+        template: PathBuf,
+        /// Output file (atomically written with 0600 permissions)
+        #[arg(long, env = "OP1_OUTPUT")]
+        out: PathBuf,
+    },
+    /// Generate a cryptographically strong password or numeric PIN (never let an LLM invent one)
+    Generate {
+        /// Length in characters (8-256; ignored for --pin, which clamps to 4-12)
+        #[arg(long, default_value_t = 32)]
+        length: usize,
+        /// Exclude uppercase letters
+        #[arg(long, default_value_t = false)]
+        no_uppercase: bool,
+        /// Exclude lowercase letters
+        #[arg(long, default_value_t = false)]
+        no_lowercase: bool,
+        /// Exclude digits
+        #[arg(long, default_value_t = false)]
+        no_digits: bool,
+        /// Exclude symbols
+        #[arg(long, default_value_t = false)]
+        no_symbols: bool,
+        /// Generate a numeric PIN instead of a password
+        #[arg(long, default_value_t = false)]
+        pin: bool,
+    },
+    /// Print shell completion scripts (bash, zsh, fish, powershell)
+    Completions {
+        #[arg(long, default_value = "zsh")]
+        shell: clap_complete::Shell,
     },
     /// Create a new encrypted item in an allowed vault (requires `write` policy mode)
     Create {
@@ -401,6 +461,9 @@ enum Commands {
         /// Opt-in trusted reverse proxy user header (e.g. Tailscale-User-Login, Cf-Access-Authenticated-User-Email)
         #[arg(long, env = "OP1_TRUST_PROXY_HEADER")]
         trust_proxy_header: Option<String>,
+        /// CIDR allowlist of peers permitted to set the trusted proxy header (comma-separated; defaults to loopback-only)
+        #[arg(long, env = "OP1_TRUSTED_PROXY_CIDRS", value_delimiter = ',')]
+        trusted_proxy_cidrs: Vec<String>,
         /// Allow binding to a non-loopback interface without any token or proxy auth (unsafe)
         #[arg(long, default_value_t = false)]
         allow_unauthenticated: bool,
@@ -479,10 +542,18 @@ enum Commands {
         /// Use OS Keychain (`--keychain`) instead of secret files
         #[arg(long, default_value_t = true)]
         keychain: bool,
+        /// Mint a dedicated scoped API token for this client (strongly recommended with --daemon:
+        /// binds session leases to this client instead of sharing the global token)
+        #[arg(long, default_value_t = false)]
+        mint_token: bool,
+        /// Access modes for the minted token (with --mint-token)
+        #[arg(long, value_delimiter = ',', default_value = "metadata,blind_inject")]
+        token_modes: Vec<String>,
     },
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
 enum ServiceSubcommand {
     /// Install and start a user-level background daemon (macOS LaunchAgent / Linux systemd --user)
     Install {
@@ -494,6 +565,9 @@ enum ServiceSubcommand {
         policy: Option<PathBuf>,
         #[arg(long, env = "OP1_AUDIT_LOG")]
         audit_log: Option<PathBuf>,
+        /// Path persisting revoked capability-token JTIs (default ~/.password-manager-mcp/revoked-jtis.json)
+        #[arg(long, env = "OP1_REVOCATION_FILE")]
+        revocation_file: Option<PathBuf>,
         /// Unix domain socket path (recommended on Unix for zero network exposure)
         #[arg(long, env = "OP1_SOCKET")]
         socket: Option<PathBuf>,
@@ -576,6 +650,39 @@ enum PolicySubcommand {
     Init {
         #[arg(long, default_value = "policy.toml")]
         out: PathBuf,
+    },
+    /// Validate a policy.toml and report rules, tokens, webhooks, and security warnings
+    Validate {
+        /// Path to policy.toml (defaults to --policy / OP1_POLICY)
+        #[arg(long, env = "OP1_POLICY")]
+        path: Option<PathBuf>,
+    },
+    /// Dry-run a policy decision without side effects (no prompts, leases, audit, or webhooks)
+    Test {
+        /// Path to policy.toml (defaults to --policy / OP1_POLICY)
+        #[arg(long, env = "OP1_POLICY")]
+        path: Option<PathBuf>,
+        /// Caller identity to simulate
+        #[arg(long, default_value = "simulated-agent")]
+        caller: String,
+        /// Vault name to simulate
+        #[arg(long)]
+        vault: String,
+        /// Item title to simulate
+        #[arg(long)]
+        item: String,
+        /// Field id or label to simulate (optional)
+        #[arg(long)]
+        field: Option<String>,
+        /// Access mode: metadata | blind_inject | read_field | raw_reveal | write | admin
+        #[arg(long, default_value = "read_field")]
+        mode: String,
+        /// Action label to simulate (e.g. cli_get_field)
+        #[arg(long, default_value = "policy_test")]
+        action: String,
+        /// Tags to simulate (comma-separated)
+        #[arg(long, value_delimiter = ',')]
+        tags: Vec<String>,
     },
 }
 
@@ -669,6 +776,165 @@ fn parse_kv_fields(raw: &[String], concealed: bool) -> Result<Vec<NewFieldSpec>>
         });
     }
     Ok(out)
+}
+
+/// Resolve an env value template via the daemon: bare `op://` URIs or `{{op://...}}` interpolations.
+async fn resolve_via_daemon(client: &DaemonClient, template: &str) -> Result<Zeroizing<String>> {
+    if !template.contains("op://") {
+        return Ok(Zeroizing::new(template.to_string()));
+    }
+    let mut out = String::new();
+    let mut rest = template;
+    while let Some(pos) = rest.find("{{") {
+        out.push_str(&rest[..pos]);
+        let after_open = &rest[pos + 2..];
+        let Some(end) = after_open.find("}}") else {
+            out.push_str(&rest[pos..]);
+            break;
+        };
+        let uri = after_open[..end].trim();
+        let secret = client
+            .resolve_op_uri(uri)
+            .await
+            .map_err(|e| anyhow::anyhow!("failed to resolve '{uri}' via daemon: {e}"))?;
+        out.push_str(&secret);
+        rest = &after_open[end + 2..];
+    }
+    out.push_str(rest);
+    Ok(Zeroizing::new(out))
+}
+
+/// Resolve an env value template against a locally unlocked broker.
+async fn resolve_template_local(
+    broker: &VaultBroker,
+    unlock: &UnlockArgs,
+    template: &str,
+) -> std::result::Result<Zeroizing<String>, String> {
+    if !template.contains("op://") {
+        return Ok(Zeroizing::new(template.to_string()));
+    }
+    let mut out = String::new();
+    let mut rest = template;
+    while let Some(pos) = rest.find("{{") {
+        out.push_str(&rest[..pos]);
+        let after_open = &rest[pos + 2..];
+        let Some(end) = after_open.find("}}") else {
+            out.push_str(&rest[pos..]);
+            break;
+        };
+        let uri = after_open[..end].trim();
+        let secret = resolve_op_uri_with_context(
+            broker,
+            uri,
+            &unlock.caller,
+            AccessMode::BlindInject,
+            unlock.lease.as_deref(),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        out.push_str(&secret);
+        rest = &after_open[end + 2..];
+    }
+    out.push_str(rest);
+    Ok(Zeroizing::new(out))
+}
+
+/// Replace every resolved secret (length >= 8) in a line with `[redacted]`.
+fn redact_secrets(line: &str, secrets: &[String]) -> String {
+    let mut out = line.to_string();
+    for s in secrets.iter().filter(|s| s.len() >= 8) {
+        if out.contains(s.as_str()) {
+            out = out.replace(s.as_str(), "[redacted]");
+        }
+    }
+    out
+}
+
+/// Pump a child output stream through line-wise secret redaction.
+async fn masked_pump<R, W>(reader: R, mut writer: W, secrets: Vec<String>)
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let mut lines = BufReader::new(reader).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        let _ = writer
+            .write_all(redact_secrets(&line, &secrets).as_bytes())
+            .await;
+        let _ = writer.write_all(b"\n").await;
+        let _ = writer.flush().await;
+    }
+}
+
+/// Atomically write bytes with 0600 permissions (temp file created from birth with 0600).
+fn write_atomic_0600(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create {}", parent.display()))?;
+    }
+    let tmp = path.with_file_name(format!(
+        ".{}.tmp-{}",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("out"),
+        uuid::Uuid::new_v4().simple()
+    ));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+            .with_context(|| format!("failed to create temp file for {}", path.display()))?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, path)
+        .with_context(|| format!("failed to finalize {}", path.display()))?;
+    Ok(())
+}
+
+fn load_policy_config(path: Option<&PathBuf>) -> Result<PolicyConfig> {
+    match path {
+        Some(p) => {
+            PolicyConfig::load(p).with_context(|| format!("failed to load policy {}", p.display()))
+        }
+        None => Ok(PolicyConfig::default()),
+    }
+}
+
+async fn run_inject(
+    unlock: &UnlockArgs,
+    template_path: &std::path::Path,
+    out: &std::path::Path,
+) -> Result<()> {
+    let template = std::fs::read_to_string(template_path)
+        .with_context(|| format!("failed to read template {}", template_path.display()))?;
+    let rendered = if let Some(client) = unlock.daemon_client()? {
+        resolve_via_daemon(&client, &template).await?
+    } else {
+        let broker = build_unlocked_broker(unlock).await?;
+        let rendered = resolve_template_local(&broker, unlock, &template)
+            .await
+            .map_err(anyhow::Error::msg)?;
+        broker.lock_by(&unlock.caller).await;
+        rendered
+    };
+    write_atomic_0600(out, rendered.as_bytes())?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "written": true,
+            "out": out.display().to_string(),
+            "mode": "0600",
+            "resolved_refs": rendered.matches("op://").count() == 0,
+        }))?
+    );
+    Ok(())
 }
 
 #[tokio::main]
@@ -1045,44 +1311,69 @@ async fn main() -> Result<()> {
                 }
             }
         }
-        Commands::Run { unlock, command } => {
-            let mut resolved_env: Vec<(String, Zeroizing<String>)> = Vec::new();
-            if let Some(client) = unlock.daemon_client()? {
-                for (k, v) in std::env::vars() {
-                    if v.starts_with("op://") {
-                        let secret = client
-                            .resolve_op_uri(&v)
-                            .await
-                            .with_context(|| format!("failed to resolve env var {k} via daemon"))?;
-                        resolved_env.push((k, Zeroizing::new(secret)));
+        Commands::Run {
+            unlock,
+            env_file,
+            mask_output,
+            no_mask,
+            command,
+        } => {
+            let use_mask = mask_output && !no_mask;
+            // Gather (key, template) pairs: explicit --env-file entries, then process env vars
+            // whose whole value is an op:// URI.
+            let mut entries: Vec<(String, String)> = Vec::new();
+            if let Some(ref ef) = env_file {
+                let content = std::fs::read_to_string(ef)
+                    .with_context(|| format!("failed to read env file {}", ef.display()))?;
+                for line in content.lines() {
+                    let line = line.trim();
+                    if line.is_empty() || line.starts_with('#') {
+                        continue;
                     }
+                    let Some((k, v)) = line.split_once('=') else {
+                        continue;
+                    };
+                    let key = k.trim().to_string();
+                    let mut val = v.trim().to_string();
+                    if (val.starts_with('"') && val.ends_with('"') && val.len() >= 2)
+                        || (val.starts_with('\'') && val.ends_with('\'') && val.len() >= 2)
+                    {
+                        val = val[1..val.len() - 1].to_string();
+                    }
+                    entries.push((key, val));
+                }
+            }
+            for (k, v) in std::env::vars() {
+                if v.contains("op://") {
+                    entries.push((k, v));
+                }
+            }
+            let mut resolved_env: Vec<(String, Zeroizing<String>)> = Vec::new();
+            let mut resolved_secrets: Vec<String> = Vec::new();
+            if let Some(client) = unlock.daemon_client()? {
+                for (k, template) in &entries {
+                    let secret = resolve_via_daemon(&client, template)
+                        .await
+                        .with_context(|| format!("failed to resolve env var {k} via daemon"))?;
+                    resolved_secrets.push(secret.to_string());
+                    resolved_env.push((k.clone(), secret));
                 }
             } else {
                 let broker = build_unlocked_broker(&unlock).await?;
-                for (k, v) in std::env::vars() {
-                    if v.starts_with("op://") {
-                        let secret = resolve_op_uri_with_context(
-                            &broker,
-                            &v,
-                            &unlock.caller,
-                            AccessMode::BlindInject,
-                            unlock.lease.as_deref(),
-                        )
+                for (k, template) in &entries {
+                    let secret = resolve_template_local(&broker, &unlock, template)
                         .await
                         .map_err(anyhow::Error::msg)
                         .with_context(|| format!("failed to resolve env var {k}"))?;
-                        resolved_env.push((k, Zeroizing::new(secret)));
-                    }
+                    resolved_secrets.push(secret.to_string());
+                    resolved_env.push((k.clone(), secret));
                 }
                 // Lock broker before spawning child process
                 broker.lock_by(&unlock.caller).await;
             }
             let (program, args) = command.split_first().context("command cannot be empty")?;
             let mut cmd = tokio::process::Command::new(program);
-            cmd.args(args)
-                .stdin(std::process::Stdio::inherit())
-                .stdout(std::process::Stdio::inherit())
-                .stderr(std::process::Stdio::inherit());
+            cmd.args(args).stdin(std::process::Stdio::inherit());
             // Scrub all OP1_* broker credentials & tokens so child processes NEVER inherit master secrets
             for (k, _) in std::env::vars() {
                 if k.starts_with("OP1_") {
@@ -1092,13 +1383,51 @@ async fn main() -> Result<()> {
             for (k, v) in &resolved_env {
                 cmd.env(k, v.as_str());
             }
-            let status = cmd
-                .status()
-                .await
-                .with_context(|| format!("failed to execute '{program}'"))?;
-            drop(resolved_env);
-            if !status.success() {
-                std::process::exit(status.code().unwrap_or(1));
+            if use_mask {
+                cmd.stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped());
+                let mut child = cmd
+                    .spawn()
+                    .with_context(|| format!("failed to execute '{program}'"))?;
+                let mut handles = Vec::new();
+                if let Some(out) = child.stdout.take() {
+                    handles.push(tokio::spawn(masked_pump(
+                        out,
+                        tokio::io::stdout(),
+                        resolved_secrets.clone(),
+                    )));
+                }
+                if let Some(err) = child.stderr.take() {
+                    handles.push(tokio::spawn(masked_pump(
+                        err,
+                        tokio::io::stderr(),
+                        resolved_secrets.clone(),
+                    )));
+                }
+                let status = child
+                    .wait()
+                    .await
+                    .with_context(|| format!("child '{program}' failed"))?;
+                for h in handles {
+                    let _ = h.await;
+                }
+                drop(resolved_env);
+                drop(resolved_secrets);
+                if !status.success() {
+                    std::process::exit(status.code().unwrap_or(1));
+                }
+            } else {
+                cmd.stdout(std::process::Stdio::inherit())
+                    .stderr(std::process::Stdio::inherit());
+                let status = cmd
+                    .status()
+                    .await
+                    .with_context(|| format!("failed to execute '{program}'"))?;
+                drop(resolved_env);
+                drop(resolved_secrets);
+                if !status.success() {
+                    std::process::exit(status.code().unwrap_or(1));
+                }
             }
         }
         Commands::Create {
@@ -1206,12 +1535,62 @@ async fn main() -> Result<()> {
                 );
             }
         }
+        Commands::Inject {
+            unlock,
+            template,
+            out,
+        } => {
+            run_inject(&unlock, &template, &out).await?;
+        }
+        Commands::Generate {
+            length,
+            no_uppercase,
+            no_lowercase,
+            no_digits,
+            no_symbols,
+            pin,
+        } => {
+            let value = if pin {
+                use rand::Rng;
+                let n = length.clamp(4, 12);
+                let mut rng = rand::thread_rng();
+                (0..n)
+                    .map(|_| rng.gen_range(0..10).to_string())
+                    .collect::<String>()
+            } else {
+                password_manager_mcp::broker::generate_password(
+                    length,
+                    !no_uppercase,
+                    !no_lowercase,
+                    !no_digits,
+                    !no_symbols,
+                )
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "kind": if pin { "pin" } else { "password" },
+                    "length": value.len(),
+                    "value": value,
+                }))?
+            );
+        }
+        Commands::Completions { shell } => {
+            let mut cmd = Cli::command();
+            clap_complete::generate(
+                shell,
+                &mut cmd,
+                "password-manager-mcp",
+                &mut std::io::stdout(),
+            );
+        }
         Commands::Service { action } => match action {
             ServiceSubcommand::Install {
                 snapshot,
                 email,
                 policy,
                 audit_log,
+                revocation_file,
                 socket,
                 bind,
                 allow_vaults,
@@ -1220,13 +1599,19 @@ async fn main() -> Result<()> {
                 dry_run,
             } => {
                 let bin = std::env::current_exe()
-                    .context("failed to determine current 1pw-mcp binary path")?;
+                    .context("failed to determine current password-manager-mcp binary path")?;
+                // Default the socket and revocation paths under ~/.password-manager-mcp (0700 dir)
+                // instead of world-readable /tmp.
+                let socket = socket.or_else(|| default_state_dir().map(|d| d.join("daemon.sock")));
+                let revocation_file = revocation_file
+                    .or_else(|| default_state_dir().map(|d| d.join("revoked-jtis.json")));
                 let cfg = ServiceConfig {
                     binary_path: bin.to_string_lossy().to_string(),
                     snapshot,
                     email,
                     policy,
                     audit_log,
+                    revocation_file,
                     socket,
                     bind,
                     allow_vaults,
@@ -1284,6 +1669,7 @@ async fn main() -> Result<()> {
             token_file,
             token_cmd,
             trust_proxy_header,
+            trusted_proxy_cidrs,
             allow_unauthenticated,
         } => {
             let resolved_token = resolve_secret(&SecretResolutionInput {
@@ -1299,15 +1685,25 @@ async fn main() -> Result<()> {
             })?
             .map(|z| z.to_string());
 
+            let parsed_cidrs = trusted_proxy_cidrs
+                .iter()
+                .map(|c| {
+                    c.trim().parse::<ipnet::IpNet>().map_err(|e| {
+                        anyhow::anyhow!("invalid --trusted-proxy-cidrs entry '{c}': {e}")
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+
             let broker = build_unlocked_broker(&unlock).await?;
             let has_scoped_tokens = !broker.policy().config().api_tokens.is_empty();
             let state = AppState::new(broker, resolved_token.clone())
-                .with_proxy_header(trust_proxy_header.clone());
+                .with_proxy_header(trust_proxy_header.clone())
+                .with_trusted_proxy_cidrs(parsed_cidrs);
 
             if let Some(sock_path) = socket {
                 #[cfg(unix)]
                 {
-                    onepw_mcp::server::serve_uds(&sock_path, state).await?;
+                    password_manager_mcp::server::serve_uds(&sock_path, state).await?;
                 }
                 #[cfg(not(unix))]
                 {
@@ -1318,11 +1714,11 @@ async fn main() -> Result<()> {
                 if !bind.ip().is_loopback()
                     && resolved_token.is_none()
                     && !has_scoped_tokens
-                    && trust_proxy_header.is_none()
+                    && (trust_proxy_header.is_none() || state.trusted_proxy_cidrs.is_empty())
                     && !allow_unauthenticated
                 {
                     bail!(
-                        "refusing to bind to non-loopback address {bind} without --token (OP1_API_TOKEN), [[api_tokens]] in policy.toml, or --trust-proxy-header; pass --allow-unauthenticated to override"
+                        "refusing to bind to non-loopback address {bind} without --token (OP1_API_TOKEN), [[api_tokens]] in policy.toml, or --trust-proxy-header together with --trusted-proxy-cidrs; pass --allow-unauthenticated to override"
                     );
                 }
                 serve(bind, state).await?;
@@ -1451,6 +1847,81 @@ async fn main() -> Result<()> {
                 std::fs::write(&out, PolicyConfig::starter_toml())
                     .with_context(|| format!("failed to write {}", out.display()))?;
                 println!("Wrote starter policy to {}", out.display());
+            }
+            PolicySubcommand::Validate { path } => {
+                let cfg = load_policy_config(path.as_ref())?;
+                let mut warnings = Vec::new();
+                if cfg.risk.profile == GuardrailProfile::Full {
+                    warnings.push("guardrail profile is 'full' (unrestricted)".into());
+                }
+                if !cfg.risk.deny_critical {
+                    warnings.push(
+                        "deny_critical is false (critical-risk requests not hard-blocked)".into(),
+                    );
+                }
+                if cfg.default_action == password_manager_mcp::policy::PolicyAction::Auto {
+                    warnings.push("default_action is 'auto' (requests without a matching rule are auto-allowed)".into());
+                }
+                for tok in &cfg.api_tokens {
+                    if tok.sha256.is_none() && tok.token.is_some() {
+                        warnings.push(format!(
+                            "api_token '{}' stores a plaintext 'token'; prefer 'sha256' hex digest",
+                            tok.name
+                        ));
+                    }
+                }
+                for wh in &cfg.webhooks {
+                    if !password_manager_mcp::webhook::is_safe_webhook_url(&wh.url) {
+                        warnings.push(format!("webhook '{}' targets a non-public URL", wh.name));
+                    }
+                }
+                if cfg.risk.enabled && cfg.risk.model_url.is_none() {
+                    warnings.push(
+                        "risk.enabled but no --risk-model-url (deterministic scoring only)".into(),
+                    );
+                }
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "valid": true,
+                        "rules": cfg.rules.len(),
+                        "api_tokens": cfg.api_tokens.len(),
+                        "webhooks": cfg.webhooks.len(),
+                        "accounts": cfg.accounts.len(),
+                        "default_action": cfg.default_action.as_str(),
+                        "guardrail_profile": cfg.risk.profile.as_str(),
+                        "revocation_file": cfg.revocation_file.as_ref().map(|p| p.display().to_string()),
+                        "warnings": warnings,
+                    }))?
+                );
+            }
+            PolicySubcommand::Test {
+                path,
+                caller,
+                vault,
+                item,
+                field,
+                mode,
+                action,
+                tags,
+            } => {
+                let cfg = load_policy_config(path.as_ref())?;
+                let parsed_mode = AccessMode::parse_mode(&mode)?;
+                let engine = PolicyEngine::new(cfg, AuditLogger::in_memory(), None);
+                let outcome = engine
+                    .evaluate_dry(&AuthzRequest {
+                        caller,
+                        action,
+                        vault: Some(vault),
+                        item: Some(item),
+                        field,
+                        category: None,
+                        tags,
+                        mode: parsed_mode,
+                        capability_token: None,
+                    })
+                    .await;
+                println!("{}", serde_json::to_string_pretty(&outcome)?);
             }
         },
         Commands::Lease { action } => match action {
@@ -1599,15 +2070,51 @@ async fn main() -> Result<()> {
             policy,
             allow_vaults,
             keychain,
+            mint_token,
+            token_modes,
         } => {
             let bin = std::env::current_exe()
                 .ok()
                 .and_then(|p| p.to_str().map(String::from))
-                .unwrap_or_else(|| "1pw-mcp".into());
+                .unwrap_or_else(|| "password-manager-mcp".into());
             let mut env_map = serde_json::Map::new();
+            let mut extra: Option<serde_json::Value> = None;
             if let Some(ep) = daemon {
                 env_map.insert("OP1_DAEMON".into(), json!(ep));
                 env_map.insert("OP1_CALLER".into(), json!(client));
+                if mint_token {
+                    let mut bytes = [0u8; 32];
+                    rand::thread_rng().fill_bytes(&mut bytes);
+                    let raw_token = format!("pm_{}", hex::encode(bytes));
+                    let mut modes = Vec::new();
+                    for m in &token_modes {
+                        modes.push(
+                            AccessMode::parse_mode(m)
+                                .with_context(|| format!("invalid --token-modes entry '{m}'"))?,
+                        );
+                    }
+                    env_map.insert("OP1_API_TOKEN".into(), json!(raw_token));
+                    env_map.remove("OP1_CALLER");
+                    let toml_block = format!(
+                        "[[api_tokens]]\nname = \"{client}\"\nsha256 = \"{}\"\ncaller = \"{client}\"\nallowed_vaults = [{}]\nallowed_modes = [{}]",
+                        sha256_hex(&raw_token),
+                        allow_vaults
+                            .iter()
+                            .map(|v| format!("\"{}\"", v.replace('"', "")))
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                        modes
+                            .iter()
+                            .map(|m| format!("\"{}\"", m.as_str()))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    );
+                    extra = Some(json!({
+                        "minted_token": raw_token,
+                        "note": "Store this token now; it is shown only once. Paste the policy_addition block into the daemon's policy.toml and restart `password-manager-mcp serve`.",
+                        "policy_addition": toml_block,
+                    }));
+                }
             } else {
                 env_map.insert("OP1_SNAPSHOT".into(), json!(snapshot));
                 env_map.insert("OP1_EMAIL".into(), json!(email));
@@ -1639,11 +2146,28 @@ async fn main() -> Result<()> {
                 "client": client,
                 "note": "Paste into your MCP client config; credentials are loaded from the background daemon, OS Keychain, or secret files (never plaintext).",
                 "mcpServers": {
-                    "1pw-mcp": entry
-                }
+                    "password-manager-mcp": entry
+                },
+                "scoped_token": extra,
             });
             println!("{}", serde_json::to_string_pretty(&config)?);
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::redact_secrets;
+
+    #[test]
+    fn redacts_long_secrets_but_keeps_short_values() {
+        let secrets = vec!["super-secret-api-key-12345".to_string(), "abc".to_string()];
+        assert_eq!(
+            redact_secrets("token=super-secret-api-key-12345 ok", &secrets),
+            "token=[redacted] ok"
+        );
+        assert_eq!(redact_secrets("abc is kept", &secrets), "abc is kept");
+        assert_eq!(redact_secrets("nothing here", &secrets), "nothing here");
+    }
 }
