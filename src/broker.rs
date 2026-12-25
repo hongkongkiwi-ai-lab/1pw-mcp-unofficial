@@ -1,4 +1,5 @@
 use crate::accounts::{AccountSummary, ProviderKind};
+use crate::auth::sha256_hex;
 use crate::crypto::auk::AccountUnlockKey;
 use crate::crypto::keyset::Keyring;
 use crate::error::{OpError, Result};
@@ -1018,4 +1019,207 @@ pub fn generate_pin(digits: usize) -> String {
 
 fn generate_random_secret(len: usize) -> String {
     generate_password(len, true, true, true, true)
+}
+
+/// One finding from a vault health scan (never contains secret values).
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct ItemHealthFinding {
+    pub item: String,
+    pub vault: String,
+    pub uuid: String,
+    pub issues: Vec<String>,
+    pub score: u8,
+}
+
+/// Vault-wide secret health scan: weak secrets, cross-item reuse, and rotation age.
+/// Computed entirely inside the broker; results contain titles and issue labels only,
+/// never secret values. Reuses the caller's policy authorization for the whole scan.
+pub fn health_report(items: &[DecryptedItem]) -> Vec<ItemHealthFinding> {
+    use std::collections::HashMap;
+
+    let mut reuse: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut secrets: Vec<Option<String>> = Vec::with_capacity(items.len());
+    for it in items {
+        let secret = extract_primary_secret(it);
+        if let Some(secret) = &secret {
+            let fp = sha256_hex(secret);
+            reuse.entry(fp).or_default().push(secrets.len());
+        }
+        secrets.push(secret);
+    }
+
+    let mut out = Vec::new();
+    for (idx, it) in items.iter().enumerate() {
+        let mut issues = Vec::new();
+        let vault = it
+            .overview
+            .get("vault")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&it.vault_uuid)
+            .to_string();
+
+        if let Some(secret) = &secrets[idx] {
+            let group = &reuse[&sha256_hex(secret)];
+            if group.len() > 1 {
+                issues.push(format!(
+                    "reused in {} items (same secret value appears elsewhere)",
+                    group.len()
+                ));
+            }
+        } else {
+            issues.push("no secret field found".into());
+        }
+
+        if let Some(secret) = &secrets[idx]
+            && let Some(weak) = weakness_reasons(secret)
+        {
+            issues.extend(weak);
+        }
+
+        let age = rotation_age_days(it);
+        match age {
+            Some(days) if days > 365 => {
+                issues.push(format!("not rotated in {days} days"));
+            }
+            _ => {}
+        }
+
+        if !issues.is_empty() {
+            let mut score = 100u8;
+            if issues.iter().any(|i| i.contains("reused")) {
+                score = score.saturating_sub(35);
+            }
+            if issues.iter().any(|i| i.contains("weak")) {
+                score = score.saturating_sub(25);
+            }
+            if issues.iter().any(|i| i.contains("not rotated")) {
+                score = score.saturating_sub(15);
+            }
+            if issues.iter().any(|i| i.contains("no secret")) {
+                score = score.saturating_sub(5);
+            }
+            out.push(ItemHealthFinding {
+                item: it.title.clone(),
+                vault,
+                uuid: it.uuid.clone(),
+                issues,
+                score,
+            });
+        }
+    }
+    out.sort_by_key(|f| f.score);
+    out
+}
+
+/// The item's primary secret: first CONCEALED field value (password/credential style).
+fn extract_primary_secret(it: &DecryptedItem) -> Option<String> {
+    let fields = it.details.get("fields")?.as_array()?;
+    fields
+        .iter()
+        .find(|f| {
+            f.get("type").and_then(|t| t.as_str()) == Some("CONCEALED")
+                && f.get("value")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| !s.is_empty())
+                && f.get("id").and_then(|v| v.as_str()) != Some("private_key")
+                && f.get("id").and_then(|v| v.as_str()) != Some("public_key")
+        })
+        .and_then(|f| f.get("value").and_then(|v| v.as_str()))
+        .map(str::to_string)
+}
+
+/// Weakness heuristics: length and charset variety.
+fn weakness_reasons(secret: &str) -> Option<Vec<String>> {
+    let mut reasons = Vec::new();
+    let has_lower = secret.chars().any(|c| c.is_ascii_lowercase());
+    let has_upper = secret.chars().any(|c| c.is_ascii_uppercase());
+    let has_digit = secret.chars().any(|c| c.is_ascii_digit());
+    let has_symbol = secret.chars().any(|c| !c.is_ascii_alphanumeric());
+    let variety = usize::from(has_lower)
+        + usize::from(has_upper)
+        + usize::from(has_digit)
+        + usize::from(has_symbol);
+    if secret.len() < 12 {
+        reasons.push("weak: shorter than 12 characters".into());
+    }
+    if variety <= 2 {
+        reasons.push("weak: low character variety".into());
+    }
+    if reasons.is_empty() {
+        None
+    } else {
+        Some(reasons)
+    }
+}
+
+/// Days since the last rotation recorded in `passwordHistory` (None when unknown).
+fn rotation_age_days(it: &DecryptedItem) -> Option<u64> {
+    let history = it.details.get("passwordHistory")?.as_array()?;
+    let last = history
+        .iter()
+        .filter_map(|h| {
+            h.get("updatedAt")
+                .or_else(|| h.get("time"))
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.parse::<jiff::Timestamp>().ok())
+        })
+        .max()?;
+    let now = jiff::Timestamp::now();
+    Some(((now - last).as_secs() / 86_400) as u64)
+}
+
+#[cfg(test)]
+mod health_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn item(title: &str, secret: &str) -> DecryptedItem {
+        DecryptedItem {
+            uuid: uuid::Uuid::new_v4().to_string(),
+            vault_uuid: "v1".into(),
+            category_uuid: "102".into(),
+            title: title.into(),
+            overview: json!({ "title": title }),
+            details: json!({ "fields": [
+                { "id": "credential", "type": "CONCEALED", "value": secret }
+            ]}),
+            account: None,
+            provider: None,
+        }
+    }
+
+    #[test]
+    fn flags_weak_reused_and_clean_items() {
+        let items = vec![
+            item("short", "abc"),
+            item("low-variety", "aaaaaaaaaaaaaaaaaaaa"),
+            item("strong", "Xk9$mQ2vLp7#RtZ4wYn8"),
+        ];
+        let report = health_report(&items);
+        let titles: Vec<&str> = report.iter().map(|f| f.item.as_str()).collect();
+        assert!(titles.contains(&"short"), "short secret must be flagged");
+        assert!(
+            titles.contains(&"low-variety"),
+            "low variety must be flagged"
+        );
+        assert!(
+            !titles.contains(&"strong"),
+            "strong unique secret must pass"
+        );
+        let reused = items;
+        let dupes = vec![
+            item("a", "same-secret-value-123456"),
+            item("b", "same-secret-value-123456"),
+        ];
+        let report2 = health_report(&dupes);
+        assert_eq!(report2.len(), 2, "both reused items flagged");
+        assert!(report2[0].issues.iter().any(|i| i.contains("reused")));
+        assert!(
+            report
+                .iter()
+                .all(|f| !f.issues.iter().any(|i| i.to_lowercase().contains("xk9"))),
+            "no secret values in findings"
+        );
+        let _ = reused;
+    }
 }

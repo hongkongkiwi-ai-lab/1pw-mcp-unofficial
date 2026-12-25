@@ -347,6 +347,14 @@ enum Commands {
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
+    /// Scan the vault for weak, reused, or stale secrets (results never contain secret values)
+    Health {
+        #[command(flatten)]
+        unlock: UnlockArgs,
+        /// Output raw JSON (default: pretty JSON anyway; kept for scripting clarity)
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
     /// Render a template file, resolving every `{{op://vault/item/field}}` reference, atomically written 0600
     Inject {
         #[command(flatten)]
@@ -1543,6 +1551,30 @@ async fn main() -> Result<()> {
                     }))?
                 );
             }
+        }
+        Commands::Health { unlock, json: _ } => {
+            let broker = build_unlocked_broker(&unlock).await?;
+            broker
+                .policy()
+                .authorize(AuthzRequest {
+                    caller: unlock.caller.clone(),
+                    action: "cli_health_report".into(),
+                    vault: None,
+                    item: None,
+                    field: None,
+                    category: None,
+                    tags: vec![],
+                    mode: AccessMode::ReadField,
+                    capability_token: unlock.lease.clone(),
+                })
+                .await?;
+            let items = broker.list_items(None).await?;
+            let report = password_manager_mcp::broker::health_report(&items);
+            broker.lock_by(&unlock.caller).await;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::to_value(&report)?)?
+            );
         }
         Commands::Inject {
             unlock,

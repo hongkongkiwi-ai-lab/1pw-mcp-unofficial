@@ -475,6 +475,12 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "pm_health_report",
+            "description": "Scan the vault for weak, reused, or stale secrets. Results contain item titles and issue labels only - never secret values.",
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+        },
+        {
             "name": "op_list_leases",
             "description": "List active scoped session leases in the broker.",
             "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
@@ -1165,6 +1171,28 @@ async fn dispatch_tool(
                 "categoryUuid": item.category_uuid,
                 "tags": item_tags(&item),
                 "notes": note
+            }))
+        }
+        "pm_health_report" => {
+            authorize_tool(
+                broker,
+                caller,
+                "op_health_report",
+                None,
+                None,
+                None,
+                None,
+                vec![],
+                AccessMode::ReadField,
+                capability_token,
+                auth_id,
+            )
+            .await?;
+            let items = broker.list_items(None).await.map_err(|e| e.to_string())?;
+            let report = crate::broker::health_report(&items);
+            Ok(json!({
+                "scanned": items.len(),
+                "findings": report,
             }))
         }
         "op_ssh_sign" => {
