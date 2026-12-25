@@ -6,8 +6,8 @@ use crate::risk::{
     RiskAssessment, RiskConfig, RiskContext, RiskLevel, apply_guardrails, assess_risk,
 };
 use crate::webhook::{WebhookConfig, WebhookEvent, dispatch_webhooks};
-use chrono::Utc;
 use hmac::{Hmac, Mac};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::collections::HashMap;
@@ -923,7 +923,7 @@ impl PolicyEngine {
             &self.config.webhooks,
             WebhookEvent {
                 event: "lock".into(),
-                ts: Utc::now().to_rfc3339(),
+                ts: Timestamp::now().to_string(),
                 req_id,
                 caller: caller.to_string(),
                 action: "lock".into(),
@@ -1190,7 +1190,7 @@ impl PolicyEngine {
             vaults: vec![vault.to_string()],
             items: vec![item.to_string()],
             modes: vec![req.mode],
-            created_at: Utc::now().to_rfc3339(),
+            created_at: Timestamp::now().to_string(),
             expires_at_unix: now_unix().saturating_add(clamped_ttl),
             source: "session_approval".into(),
         };
@@ -1261,7 +1261,7 @@ impl PolicyEngine {
             item: req.item.clone(),
             field: req.field.clone(),
             mode: req.mode,
-            created_at: Utc::now().to_rfc3339(),
+            created_at: Timestamp::now().to_string(),
             suggested_ttl_secs: ttl_secs,
             risk_score: risk.score,
             risk_level: risk.level.as_str().into(),
@@ -1312,7 +1312,7 @@ impl PolicyEngine {
             &self.config.webhooks,
             WebhookEvent {
                 event: "approval_requested".into(),
-                ts: Utc::now().to_rfc3339(),
+                ts: Timestamp::now().to_string(),
                 req_id: req_id.to_string(),
                 caller: req.caller.clone(),
                 action: req.action.clone(),

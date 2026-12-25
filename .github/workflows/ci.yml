@@ -70,8 +70,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: taiki-e/install-action@28a0d61e3ae07a4ef85199c7f350b69fa59f8d3e # cargo-audit
       - run: cargo generate-lockfile
-      # RUSTSEC-2023-0071 (rsa Marvin timing sidechannel): RSA-OAEP is only used locally
-      # to unwrap trusted local vault keys (never exposed as a network oracle).
-      # RUSTSEC-2026-0543 (chrono unmaintained): no patched release exists; tracked for a
-      # jiff migration. Unmaintained-crate warnings are not security vulnerabilities.
+      # Legacy advisory ignores. Both are resolved in the current dependency tree
+      # (rsa 0.10 fixes RUSTSEC-2023-0071; chrono was fully removed for jiff, fixing
+      # RUSTSEC-2026-0543) but are retained defensively in case a transitive dep
+      # reintroduces the affected crates.
       - run: cargo audit --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2026-0543

@@ -1,5 +1,5 @@
 use crate::error::{OpError, Result};
-use chrono::Utc;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
@@ -243,7 +243,7 @@ impl AuditLogger {
     ) -> AuditEntry {
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let mut entry = AuditEntry {
-            ts: Utc::now().to_rfc3339(),
+            ts: Timestamp::now().to_string(),
             req_id: req_id.into(),
             caller: caller.into(),
             action: action.into(),

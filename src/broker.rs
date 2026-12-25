@@ -8,7 +8,7 @@ use crate::protocol::b5::{
 };
 use crate::protocol::bitwarden::{BitwardenClient, BitwardenSnapshot};
 use crate::store::EncryptedSnapshot;
-use chrono::Utc;
+use jiff::Timestamp;
 use rand::RngExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -896,7 +896,7 @@ impl VaultBroker {
                 .and_then(|h| h.as_array_mut())
             {
                 hist.push(json!({
-                    "time": Utc::now().timestamp(),
+                    "time": Timestamp::now().as_second(),
                     "value": prev,
                 }));
             }
