@@ -364,7 +364,9 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "vault": { "type": "string", "description": "Optional vault UUID or name" },
                     "category": { "type": "string", "description": "Optional category name or UUID (e.g. 'login', 'secure_note', 'ssh_key', 'api_credential', 'database')" },
-                    "tag": { "type": "string", "description": "Optional tag glob filter (e.g. 'dev', 'ci', 'ssh*')" }
+                    "tag": { "type": "string", "description": "Optional tag glob filter (e.g. 'dev', 'ci', 'ssh*')" },
+                    "limit": { "type": "integer", "description": "Max items to return (max 1000; default 200). Returns an {items,total,offset} envelope when set." },
+                    "offset": { "type": "integer", "description": "Skip this many items before applying limit" }
                 },
                 "additionalProperties": false
             }

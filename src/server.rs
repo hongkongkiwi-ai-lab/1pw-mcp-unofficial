@@ -641,6 +641,11 @@ async fn api_lock(
     authorize_admin_action(&state, &headers, &id, "api_lock").await?;
     let caller = extract_caller_for(&headers, &id);
     state.broker.lock_by(&caller).await;
+    // MCP 2025-06-18: tell SSE subscribers that tool availability changed.
+    let _ = state.mcp_events.send(json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/tools/list_changed"
+    }));
     Ok(Json(json!({ "locked": true })))
 }
 
@@ -683,6 +688,8 @@ struct ItemsQuery {
     q: Option<String>,
     category: Option<String>,
     tag: Option<String>,
+    limit: Option<usize>,
+    offset: Option<usize>,
 }
 
 async fn api_items(
@@ -740,7 +747,22 @@ async fn api_items(
             summaries.push(item_summary(it));
         }
     }
-    Ok(Json(Value::Array(summaries)))
+    let total = summaries.len();
+    let mut page: Vec<Value> = summaries
+        .into_iter()
+        .skip(params.offset.unwrap_or(0))
+        .take(params.limit.map(|l| l.min(1000)).unwrap_or(usize::MAX))
+        .collect();
+    if params.limit.is_some() || params.offset.unwrap_or(0) > 0 {
+        Ok(Json(json!({
+            "items": page,
+            "total": total,
+            "offset": params.offset.unwrap_or(0),
+        })))
+    } else {
+        let _ = &mut page;
+        Ok(Json(Value::Array(page)))
+    }
 }
 
 #[derive(Deserialize)]
