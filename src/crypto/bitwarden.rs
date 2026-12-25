@@ -8,8 +8,7 @@ use hmac::{Hmac, Mac};
 use pbkdf2::pbkdf2;
 use rand::Rng;
 use rsa::pkcs8::DecodePrivateKey;
-use rsa::{Oaep, RsaPrivateKey, RsaPublicKey};
-use sha1::Sha1;
+use rsa::{Oaep, PrivateKey, PublicKey};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
@@ -247,17 +246,17 @@ pub fn decrypt_cipher_string(
 }
 
 /// Encrypt a symmetric key (or arbitrary bytes) using RSA-2048-OAEP-SHA1 (`4.<ct>`).
-pub fn encrypt_rsa_cipher_string(pub_key: &RsaPublicKey, plaintext: &[u8]) -> Result<String> {
-    let mut rng = rsa::rand_core::OsRng;
+pub fn encrypt_rsa_cipher_string(pub_key: &PublicKey, plaintext: &[u8]) -> Result<String> {
+    let mut rng = rand::rngs::SysRng;
     let ct = pub_key
-        .encrypt(&mut rng, Oaep::new::<Sha1>(), plaintext)
+        .encrypt(&mut rng, Oaep::<sha1_v11::Sha1>::new(), plaintext)
         .map_err(|e| OpError::Crypto(format!("Bitwarden RSA-OAEP encrypt failed: {e}")))?;
     Ok(format!("4.{}", general_purpose::STANDARD.encode(ct)))
 }
 
 /// Decrypt a Bitwarden RSA-OAEP CipherString (`4.<ct>` = SHA-1, `3.<ct>` = SHA-256).
 pub fn decrypt_rsa_cipher_string(
-    pri_key: &RsaPrivateKey,
+    pri_key: &PrivateKey,
     cipher_str: &str,
 ) -> Result<Zeroizing<Vec<u8>>> {
     let (ctype, payload) = cipher_str
@@ -269,11 +268,13 @@ pub fn decrypt_rsa_cipher_string(
         .map_err(|e| OpError::Crypto(format!("invalid RSA cipher base64: {e}")))?;
     let pt = match ctype {
         "4" => pri_key
-            .decrypt(Oaep::new::<Sha1>(), &ct)
+            .decrypt(Oaep::<sha1_v11::Sha1>::new(), &ct)
             .map_err(|e| OpError::Crypto(format!("Bitwarden RSA-OAEP-SHA1 decrypt failed: {e}")))?,
-        "3" => pri_key.decrypt(Oaep::new::<Sha256>(), &ct).map_err(|e| {
-            OpError::Crypto(format!("Bitwarden RSA-OAEP-SHA256 decrypt failed: {e}"))
-        })?,
+        "3" => pri_key
+            .decrypt(Oaep::<sha2_v11::Sha256>::new(), &ct)
+            .map_err(|e| {
+                OpError::Crypto(format!("Bitwarden RSA-OAEP-SHA256 decrypt failed: {e}"))
+            })?,
         other => {
             return Err(OpError::Crypto(format!(
                 "unsupported Bitwarden RSA cipher type: {other}"
@@ -284,12 +285,9 @@ pub fn decrypt_rsa_cipher_string(
 }
 
 /// Decrypt a Bitwarden PKCS#8 DER RSA private key protected by the user's symmetric key.
-pub fn decrypt_private_key(
-    sym_key: &BitwardenSymKey,
-    enc_private_key: &str,
-) -> Result<RsaPrivateKey> {
+pub fn decrypt_private_key(sym_key: &BitwardenSymKey, enc_private_key: &str) -> Result<PrivateKey> {
     let der = decrypt_cipher_string(sym_key, enc_private_key)?;
-    RsaPrivateKey::from_pkcs8_der(&der)
+    PrivateKey::from_pkcs8_der(&der)
         .map_err(|e| OpError::Crypto(format!("invalid Bitwarden PKCS#8 RSA key: {e}")))
 }
 
@@ -337,8 +335,8 @@ mod tests {
         };
         let mk = derive_master_key("alice@example.com", "battery-staple", &params).unwrap();
         let stretched = stretch_key(&mk).unwrap();
-        let mut rng = rsa::rand_core::OsRng;
-        let pri = RsaPrivateKey::new(&mut rng, 2048).unwrap();
+        let mut rng = rand::rngs::SysRng;
+        let pri = PrivateKey::new(&mut rng, 2048).unwrap();
         let pub_key = pri.to_public_key();
         let der = pri.to_pkcs8_der().unwrap();
         let enc_pri = encrypt_cipher_string(&stretched, der.as_bytes()).unwrap();

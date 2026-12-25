@@ -6,7 +6,7 @@ use crate::crypto::bitwarden::{
 use crate::error::{OpError, Result};
 use crate::protocol::b5::{DecryptedItem, DecryptedVault};
 use reqwest::Client;
-use rsa::RsaPrivateKey;
+use rsa::PrivateKey;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -146,7 +146,7 @@ pub struct BitwardenSnapshot {
 /// Unlocked Bitwarden keyring (user key + optional RSA key + unwrapped organization keys).
 pub struct BitwardenKeyring {
     pub user_key: BitwardenSymKey,
-    pub private_key: Option<RsaPrivateKey>,
+    pub private_key: Option<PrivateKey>,
     pub org_keys: HashMap<String, BitwardenSymKey>,
 }
 

@@ -8,7 +8,6 @@ use crate::crypto::secret_key::SecretKey;
 use crate::error::Result;
 use crate::protocol::b5::{EncryptedItem, VaultAccess, VaultAttrs, VaultInfo};
 use rand::Rng;
-use rsa::RsaPrivateKey;
 use rsa::traits::{PrivateKeyParts, PublicKeyParts};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -83,18 +82,18 @@ impl EncryptedSnapshot {
         let mut rng = rand::rng();
 
         let master_ks_uuid = uuid::Uuid::new_v4().to_string();
-        let pri = RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048)
+        let pri = rsa::PrivateKey::new(&mut rand::rngs::SysRng, 2048)
             .map_err(|e| crate::error::OpError::Crypto(format!("RSA keygen failed: {e}")))?;
         let pub_key = pri.to_public_key();
 
         let pri_jwk = RsaPrivateJwk {
             kty: "RSA".into(),
             kid: master_ks_uuid.clone(),
-            n: b64url_encode(&pri.n().to_bytes_be()),
-            e: b64url_encode(&pri.e().to_bytes_be()),
-            d: b64url_encode(&pri.d().to_bytes_be()),
-            p: b64url_encode(&pri.primes()[0].to_bytes_be()),
-            q: b64url_encode(&pri.primes()[1].to_bytes_be()),
+            n: b64url_encode(&pri.n().to_be_bytes_trimmed_vartime()),
+            e: b64url_encode(&pri.e().to_be_bytes_trimmed_vartime()),
+            d: b64url_encode(&pri.d().to_be_bytes_trimmed_vartime()),
+            p: b64url_encode(&pri.primes()[0].to_be_bytes_trimmed_vartime()),
+            q: b64url_encode(&pri.primes()[1].to_be_bytes_trimmed_vartime()),
             dp: None,
             dq: None,
             qi: None,

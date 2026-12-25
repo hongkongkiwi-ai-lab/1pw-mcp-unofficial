@@ -71,6 +71,7 @@ jobs:
       - uses: taiki-e/install-action@28a0d61e3ae07a4ef85199c7f350b69fa59f8d3e # cargo-audit
       - run: cargo generate-lockfile
       # RUSTSEC-2023-0071 (rsa Marvin timing sidechannel): RSA-OAEP is only used locally
-      # to unwrap trusted local 1Password vault keys (never exposed as a network oracle),
-      # and awaits stable rsa 0.10.
-      - run: cargo audit --ignore RUSTSEC-2023-0071
+      # to unwrap trusted local vault keys (never exposed as a network oracle).
+      # RUSTSEC-2026-0543 (chrono unmaintained): no patched release exists; tracked for a
+      # jiff migration. Unmaintained-crate warnings are not security vulnerabilities.
+      - run: cargo audit --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2026-0543

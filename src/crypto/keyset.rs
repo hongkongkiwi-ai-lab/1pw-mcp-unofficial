@@ -4,7 +4,7 @@ use crate::crypto::jwe::{
     b64_decode, decrypt_aes256_gcm, decrypt_rsa_oaep, encrypt_aes256_gcm,
 };
 use crate::error::{OpError, Result};
-use rsa::RsaPrivateKey;
+use rsa::PrivateKey;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use zeroize::{Zeroize, Zeroizing};
@@ -45,7 +45,7 @@ impl EncryptedKeyVariant {
 #[derive(Default)]
 pub struct Keyring {
     sym_keys: HashMap<String, [u8; 32]>,
-    pri_keys: HashMap<String, RsaPrivateKey>,
+    pri_keys: HashMap<String, PrivateKey>,
 }
 
 impl Drop for Keyring {
@@ -62,7 +62,7 @@ impl Keyring {
         self.sym_keys.insert(kid.into(), key);
     }
 
-    pub fn insert_pri(&mut self, kid: impl Into<String>, key: RsaPrivateKey) {
+    pub fn insert_pri(&mut self, kid: impl Into<String>, key: PrivateKey) {
         self.pri_keys.insert(kid.into(), key);
     }
 
@@ -208,18 +208,18 @@ mod tests {
         let auk = AccountUnlockKey::new("test@example.com", "correct-horse-battery", sk);
 
         // Generate RSA keypair (2048-bit to fit B5 SymmetricJwk JSON in RSA-OAEP)
-        let mut rng = rsa::rand_core::OsRng;
-        let pri = RsaPrivateKey::new(&mut rng, 2048).unwrap();
+        let mut rng = rand::rngs::SysRng;
+        let pri = PrivateKey::new(&mut rng, 2048).unwrap();
         let pub_key = pri.to_public_key();
 
         let pri_jwk = RsaPrivateJwk {
             kty: "RSA".into(),
             kid: "master-ks-uuid".into(),
-            n: b64url_encode(&pri.n().to_bytes_be()),
-            e: b64url_encode(&pri.e().to_bytes_be()),
-            d: b64url_encode(&pri.d().to_bytes_be()),
-            p: b64url_encode(&pri.primes()[0].to_bytes_be()),
-            q: b64url_encode(&pri.primes()[1].to_bytes_be()),
+            n: b64url_encode(&pri.n().to_be_bytes_trimmed_vartime()),
+            e: b64url_encode(&pri.e().to_be_bytes_trimmed_vartime()),
+            d: b64url_encode(&pri.d().to_be_bytes_trimmed_vartime()),
+            p: b64url_encode(&pri.primes()[0].to_be_bytes_trimmed_vartime()),
+            q: b64url_encode(&pri.primes()[1].to_be_bytes_trimmed_vartime()),
             dp: None,
             dq: None,
             qi: None,

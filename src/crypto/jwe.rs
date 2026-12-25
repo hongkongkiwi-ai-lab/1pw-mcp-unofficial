@@ -5,10 +5,8 @@ use aes_gcm::{
 };
 use base64::{Engine as _, engine::general_purpose};
 use rand::Rng;
-use rsa::{BigUint as RsaBigUint, Oaep, RsaPrivateKey, RsaPublicKey};
+use rsa::{BoxedUint, Oaep, PrivateKey, PublicKey};
 use serde::{Deserialize, Serialize};
-use sha1::Sha1;
-use sha2::Sha256;
 
 /// Decode standard or URL-safe base64 (with or without padding), matching 1Password's JWE/JWK fields.
 pub fn b64_decode(input: &str) -> Result<Vec<u8>> {
@@ -119,22 +117,28 @@ impl SymmetricJwk {
 }
 
 impl RsaPrivateJwk {
-    pub fn to_private_key(&self) -> Result<RsaPrivateKey> {
-        let n = RsaBigUint::from_bytes_be(&b64_decode(&self.n)?);
-        let e = RsaBigUint::from_bytes_be(&b64_decode(&self.e)?);
-        let d = RsaBigUint::from_bytes_be(&b64_decode(&self.d)?);
-        let p = RsaBigUint::from_bytes_be(&b64_decode(&self.p)?);
-        let q = RsaBigUint::from_bytes_be(&b64_decode(&self.q)?);
-        RsaPrivateKey::from_components(n, e, d, vec![p, q])
+    pub fn to_private_key(&self) -> Result<PrivateKey> {
+        let uint = |field: &str| -> Result<BoxedUint> {
+            Ok(BoxedUint::from_be_slice_vartime(&b64_decode(field)?))
+        };
+        let n = uint(&self.n)?;
+        let e = uint(&self.e)?;
+        let d = uint(&self.d)?;
+        let p = uint(&self.p)?;
+        let q = uint(&self.q)?;
+        PrivateKey::from_components(n, e, d, vec![p, q])
             .map_err(|err| OpError::Crypto(format!("invalid RSA private JWK: {err}")))
     }
 }
 
 impl RsaPublicJwk {
-    pub fn to_public_key(&self) -> Result<RsaPublicKey> {
-        let n = RsaBigUint::from_bytes_be(&b64_decode(&self.n)?);
-        let e = RsaBigUint::from_bytes_be(&b64_decode(&self.e)?);
-        RsaPublicKey::new(n, e)
+    pub fn to_public_key(&self) -> Result<PublicKey> {
+        let uint = |field: &str| -> Result<BoxedUint> {
+            Ok(BoxedUint::from_be_slice_vartime(&b64_decode(field)?))
+        };
+        let n = uint(&self.n)?;
+        let e = uint(&self.e)?;
+        PublicKey::new(n, e)
             .map_err(|err| OpError::Crypto(format!("invalid RSA public JWK: {err}")))
     }
 }
@@ -178,16 +182,16 @@ pub fn decrypt_aes256_gcm(key: &[u8; 32], iv_b64: &str, data_b64: &str) -> Resul
 }
 
 pub fn encrypt_rsa_oaep(
-    pub_key: &RsaPublicKey,
+    pub_key: &PublicKey,
     kid: &str,
     enc: &str,
     cty: &str,
     plaintext: &[u8],
 ) -> Result<AsymEncryptedData> {
-    let mut rng = rsa::rand_core::OsRng;
+    let mut rng = rand::rngs::SysRng;
     let ciphertext = match enc {
-        "RSA-OAEP-256" => pub_key.encrypt(&mut rng, Oaep::new::<Sha256>(), plaintext),
-        _ => pub_key.encrypt(&mut rng, Oaep::new::<Sha1>(), plaintext),
+        "RSA-OAEP-256" => pub_key.encrypt(&mut rng, Oaep::<sha2_v11::Sha256>::new(), plaintext),
+        _ => pub_key.encrypt(&mut rng, Oaep::<sha1_v11::Sha1>::new(), plaintext),
     }
     .map_err(|e| OpError::Crypto(format!("RSA-OAEP encrypt failed: {e}")))?;
 
@@ -199,15 +203,15 @@ pub fn encrypt_rsa_oaep(
     })
 }
 
-pub fn decrypt_rsa_oaep(pri_key: &RsaPrivateKey, env: &AsymEncryptedData) -> Result<Vec<u8>> {
+pub fn decrypt_rsa_oaep(pri_key: &PrivateKey, env: &AsymEncryptedData) -> Result<Vec<u8>> {
     let ciphertext = b64_decode(&env.data)?;
     match env.enc.as_str() {
         "RSA-OAEP-256" => pri_key
-            .decrypt(Oaep::new::<Sha256>(), &ciphertext)
+            .decrypt(Oaep::<sha2_v11::Sha256>::new(), &ciphertext)
             .map_err(|e| OpError::Crypto(format!("RSA-OAEP-256 decrypt failed: {e}"))),
         _ => pri_key
-            .decrypt(Oaep::new::<Sha1>(), &ciphertext)
-            .or_else(|_| pri_key.decrypt(Oaep::new::<Sha256>(), &ciphertext))
+            .decrypt(Oaep::<sha1_v11::Sha1>::new(), &ciphertext)
+            .or_else(|_| pri_key.decrypt(Oaep::<sha2_v11::Sha256>::new(), &ciphertext))
             .map_err(|e| OpError::Crypto(format!("RSA-OAEP decrypt failed: {e}"))),
     }
 }
