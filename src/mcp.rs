@@ -1191,9 +1191,21 @@ async fn dispatch_tool(
             )
             .await?;
             let items = broker.list_items(None).await.map_err(|e| e.to_string())?;
-            let report = crate::broker::health_report(&items);
+            // Identity vault scope applies: filter BEFORE scanning so scoped tokens only
+            // see health findings (titles, reuse correlations, ages) for their own vaults.
+            let mut scoped = Vec::new();
+            for it in &items {
+                let vname = broker
+                    .vault_name_for_uuid(&it.vault_uuid)
+                    .await
+                    .unwrap_or_default();
+                if vault_allowed_by_identity(auth_id, &vname, &it.vault_uuid) {
+                    scoped.push(it.clone());
+                }
+            }
+            let report = crate::broker::health_report(&scoped);
             Ok(json!({
-                "scanned": items.len(),
+                "scanned": scoped.len(),
                 "findings": report,
             }))
         }

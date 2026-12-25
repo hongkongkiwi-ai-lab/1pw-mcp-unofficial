@@ -1645,8 +1645,9 @@ async fn prompt_linux_dialog(
         sanitize_dialog_text(req.field.as_deref().unwrap_or("*"))
     );
     // zenity returns exit code 0 for the clicked button text on stdout.
-    if let Ok(out) = tokio::process::Command::new("/usr/bin/zenity")
+    if let Ok(out) = dialog_command("/usr/bin/zenity")
         .arg("--question")
+        .arg("--no-markup")
         .arg("--title=password-manager-mcp Approval")
         .arg(format!("--text={msg}"))
         .arg(if allow_session {
@@ -1656,7 +1657,6 @@ async fn prompt_linux_dialog(
         })
         .arg("--ok-label=Approve Once")
         .arg("--cancel-label=Deny")
-        .env_clear()
         .output()
         .await
     {
@@ -1668,12 +1668,11 @@ async fn prompt_linux_dialog(
         };
     }
     // kdialog: exit code 0 = yes/ok.
-    if let Ok(out) = tokio::process::Command::new("/usr/bin/kdialog")
+    if let Ok(out) = dialog_command("/usr/bin/kdialog")
         .arg("--title")
         .arg("password-manager-mcp Approval")
         .arg("--yesno")
         .arg(&msg)
-        .env_clear()
         .output()
         .await
     {
@@ -1721,7 +1720,10 @@ async fn prompt_windows_dialog(
         "Add-Type -AssemblyName System.Windows.Forms; $r = [System.Windows.Forms.MessageBox]::Show('{}', 'password-manager-mcp Approval', 'MessageBoxButtons::{buttons}', 'MessageBoxIcon::Warning'); Write-Output $r",
         msg.replace('\'', "''")
     );
-    let out = tokio::process::Command::new("powershell")
+    let powershell = std::env::var("SystemRoot")
+        .map(|root| format!("{root}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"))
+        .unwrap_or_else(|_| "powershell".to_string());
+    let out = tokio::process::Command::new(powershell)
         .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
         .env_clear()
         .output()
@@ -1745,10 +1747,23 @@ fn sanitize_dialog_text(s: &str) -> String {
     s.chars()
         .filter(|c| !c.is_control())
         .map(|c| match c {
-            '"' | '\'' | '\\' | '`' | '$' => ' ',
+            '"' | '\'' | '\\' | '`' | '$' | '<' | '>' => ' ',
             other => other,
         })
         .collect()
+}
+
+/// Command builder for desktop dialogs: inherits the user session (DISPLAY/Wayland/DBus) so
+/// the dialog can actually render, while scrubbing broker credential variables.
+#[cfg(target_os = "linux")]
+fn dialog_command(program: &str) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(program);
+    for (k, _) in std::env::vars() {
+        if k.starts_with("OP1_") {
+            cmd.env_remove(&k);
+        }
+    }
+    cmd
 }
 
 #[cfg(target_os = "macos")]
