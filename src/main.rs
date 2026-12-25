@@ -366,6 +366,13 @@ enum Commands {
         #[arg(long, env = "OP1_OUTPUT")]
         out: PathBuf,
     },
+    /// Store or fetch an encrypted file attachment inside a vault item (field-backed, 2 MiB cap)
+    Document {
+        #[command(flatten)]
+        unlock: UnlockArgs,
+        #[command(subcommand)]
+        action: DocumentSubcommand,
+    },
     /// Generate a cryptographically strong password or numeric PIN (never let an LLM invent one)
     Generate {
         /// Length in characters (8-256; ignored for --pin, which clamps to 4-12)
@@ -705,6 +712,43 @@ enum PolicySubcommand {
         /// Tags to simulate (comma-separated)
         #[arg(long, value_delimiter = ',')]
         tags: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum DocumentSubcommand {
+    /// Store a file as an encrypted field on a new document item (category 006)
+    Put {
+        /// File to store
+        #[arg(long)]
+        file: PathBuf,
+        /// Target vault
+        #[arg(long)]
+        vault: String,
+        /// Item title (defaults to the file name)
+        #[arg(long)]
+        title: Option<String>,
+        /// Optional plaintext notes
+        #[arg(long)]
+        notes: Option<String>,
+        /// Optional tags
+        #[arg(long, value_delimiter = ',')]
+        tags: Vec<String>,
+    },
+    /// Fetch a stored document and write it atomically with 0600 permissions
+    Get {
+        /// Item UUID or exact title
+        #[arg(long)]
+        item: String,
+        /// Optional vault filter
+        #[arg(long)]
+        vault: Option<String>,
+        /// Document name to select when the item stores several (default: first)
+        #[arg(long)]
+        name: Option<String>,
+        /// Output path
+        #[arg(long)]
+        out: PathBuf,
     },
 }
 
@@ -1089,6 +1133,119 @@ fn run_agents(action: AgentsSubcommand) -> Result<()> {
                     "agent": name,
                     "token": raw_token,
                     "note": "Store this token now; it is shown only once. Restart `password-manager-mcp serve` to apply.",
+                }))?
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Field id prefix for field-backed document attachments.
+const DOCUMENT_FIELD_PREFIX: &str = "pm_document_";
+/// 2 MiB raw cap for field-backed documents (base64 inflates ~4/3x into the snapshot).
+const DOCUMENT_MAX_BYTES: usize = 2 * 1024 * 1024;
+
+async fn run_document(unlock: &UnlockArgs, action: DocumentSubcommand) -> Result<()> {
+    use base64::Engine as _;
+    match action {
+        DocumentSubcommand::Put {
+            file,
+            vault,
+            title,
+            notes,
+            tags,
+        } => {
+            let bytes = std::fs::read(&file)
+                .with_context(|| format!("failed to read {}", file.display()))?;
+            if bytes.len() > DOCUMENT_MAX_BYTES {
+                bail!(
+                    "{} is {} bytes; field-backed documents are capped at {DOCUMENT_MAX_BYTES} bytes",
+                    file.display(),
+                    bytes.len()
+                );
+            }
+            let file_name = file
+                .file_name()
+                .and_then(|n| n.to_str())
+                .context("file has no valid file name")?
+                .to_string();
+            let item_title = title.unwrap_or_else(|| file_name.clone());
+            let broker = build_unlocked_broker(unlock).await?;
+            let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+            let created = broker
+                .create_item(
+                    &vault,
+                    &item_title,
+                    "006",
+                    vec![NewFieldSpec {
+                        id: format!("{DOCUMENT_FIELD_PREFIX}{file_name}"),
+                        label: file_name.clone(),
+                        value: encoded,
+                        concealed: true,
+                    }],
+                    notes,
+                    tags,
+                )
+                .await?;
+            broker.lock_by(&unlock.caller).await;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "stored": true,
+                    "item": created.title,
+                    "uuid": created.uuid,
+                    "vault": vault,
+                    "file": file_name,
+                    "bytes": bytes.len(),
+                }))?
+            );
+        }
+        DocumentSubcommand::Get {
+            item,
+            vault,
+            name,
+            out,
+        } => {
+            let broker = build_unlocked_broker(unlock).await?;
+            let it = broker.get_item_scoped(&item, vault.as_deref(), &[]).await?;
+            let fields = it
+                .details
+                .get("fields")
+                .and_then(|f| f.as_array())
+                .context("item has no fields")?;
+            let wanted = name.as_deref();
+            let field = fields
+                .iter()
+                .find(|f| {
+                    let id = f.get("id").and_then(|v| v.as_str()).unwrap_or_default();
+                    let label = f.get("label").and_then(|v| v.as_str()).unwrap_or_default();
+                    id.starts_with(DOCUMENT_FIELD_PREFIX)
+                        && wanted
+                            .map(|w| label == w || id == format!("{DOCUMENT_FIELD_PREFIX}{w}").as_str())
+                            .unwrap_or(true)
+                })
+                .context("no stored document field on this item (pass --name when several)")?;
+            let doc_name = field
+                .get("label")
+                .and_then(|v| v.as_str())
+                .unwrap_or("document");
+            let encoded = field
+                .get("value")
+                .and_then(|v| v.as_str())
+                .context("document field has no value")?;
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(encoded.trim())
+                .context("document field is not valid base64")?;
+            broker.lock_by(&unlock.caller).await;
+            write_atomic_0600(&out, &bytes)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "written": true,
+                    "item": it.title,
+                    "document": doc_name,
+                    "out": out.display().to_string(),
+                    "bytes": bytes.len(),
                 }))?
             );
         }
@@ -2238,6 +2395,9 @@ async fn main() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&outcome)?);
             }
         },
+        Commands::Document { unlock, action } => {
+            run_document(&unlock, action).await?;
+        }
         Commands::Agents { action } => {
             run_agents(action)?;
         }
