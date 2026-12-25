@@ -117,7 +117,7 @@ pub async fn handle_mcp_request_with_auth(
                 json!({
                     "protocolVersion": negotiated,
                     "capabilities": {
-                        "tools": { "listChanged": false },
+                        "tools": { "listChanged": true },
                         "resources": { "subscribe": false, "listChanged": false },
                         "prompts": { "listChanged": false }
                     },
@@ -970,6 +970,11 @@ async fn dispatch_tool(
                 .list_items_filtered(vault, category, tag)
                 .await
                 .map_err(|e| e.to_string())?;
+            let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let limit = args
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .map(|v| v.min(1000) as usize);
             let mut summaries = Vec::new();
             for it in &items {
                 let vname = broker
@@ -980,7 +985,22 @@ async fn dispatch_tool(
                     summaries.push(item_summary(it));
                 }
             }
-            Ok(Value::Array(summaries))
+            let total = summaries.len();
+            let mut page: Vec<Value> = summaries
+                .into_iter()
+                .skip(offset)
+                .take(limit.unwrap_or(usize::MAX))
+                .collect();
+            if limit.is_some() || offset > 0 {
+                Ok(json!({
+                    "items": page,
+                    "total": total,
+                    "offset": offset,
+                }))
+            } else {
+                let _ = &mut page;
+                Ok(Value::Array(page))
+            }
         }
         "op_search_items" | "pm_search_items" => {
             let query = args

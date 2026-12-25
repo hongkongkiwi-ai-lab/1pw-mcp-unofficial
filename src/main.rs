@@ -1136,6 +1136,13 @@ async fn run_document(unlock: &UnlockArgs, action: DocumentSubcommand) -> Result
                 .context("file has no valid file name")?
                 .to_string();
             let item_title = title.unwrap_or_else(|| file_name.clone());
+            // Field-backed writes require a local snapshot for persistence; the live-server
+            // unlock path has no persistence target and would silently discard the write.
+            if unlock.snapshot.is_none() {
+                bail!(
+                    "document storage requires a local --snapshot for persistence; live --server unlocks are read-only"
+                );
+            }
             let broker = build_unlocked_broker(unlock).await?;
             broker
                 .policy()
@@ -1144,9 +1151,9 @@ async fn run_document(unlock: &UnlockArgs, action: DocumentSubcommand) -> Result
                     action: "cli_document_put".into(),
                     vault: Some(vault.clone()),
                     item: Some(item_title.clone()),
-                    field: None,
+                    field: Some(file_name.clone()),
                     category: Some("006".into()),
-                    tags: vec![],
+                    tags: tags.clone(),
                     mode: AccessMode::Write,
                     capability_token: unlock.lease.clone(),
                 })
@@ -1187,30 +1194,37 @@ async fn run_document(unlock: &UnlockArgs, action: DocumentSubcommand) -> Result
             out,
         } => {
             let broker = build_unlocked_broker(unlock).await?;
+            // Resolve the item FIRST so authorization sees the concrete vault, category,
+            // and tags — deny rules scoped to a vault/item/tag cannot be dodged by omitting
+            // --vault or by using a UUID. The read gate then happens before any output.
+            let it = broker.get_item_scoped(&item, vault.as_deref(), &[]).await?;
+            let resolved_vault = broker
+                .vault_name_for_uuid(&it.vault_uuid)
+                .await
+                .or_else(|| vault.clone());
             broker
                 .policy()
                 .authorize(AuthzRequest {
                     caller: unlock.caller.clone(),
                     action: "cli_document_get".into(),
-                    vault: vault.clone(),
-                    item: Some(item.clone()),
-                    field: None,
-                    category: None,
-                    tags: vec![],
+                    vault: resolved_vault,
+                    item: Some(it.title.clone()),
+                    field: name.clone().or(Some("pm_document".into())),
+                    category: Some(it.category_uuid.clone()),
+                    tags: item_tags(&it),
                     mode: AccessMode::ReadField,
                     capability_token: unlock.lease.clone(),
                 })
                 .await?;
-            let it = broker.get_item_scoped(&item, vault.as_deref(), &[]).await?;
             let fields = it
                 .details
                 .get("fields")
                 .and_then(|f| f.as_array())
                 .context("item has no fields")?;
             let wanted = name.as_deref();
-            let field = fields
+            let matches: Vec<&serde_json::Value> = fields
                 .iter()
-                .find(|f| {
+                .filter(|f| {
                     let id = f.get("id").and_then(|v| v.as_str()).unwrap_or_default();
                     let label = f.get("label").and_then(|v| v.as_str()).unwrap_or_default();
                     id.starts_with(DOCUMENT_FIELD_PREFIX)
@@ -1220,7 +1234,23 @@ async fn run_document(unlock: &UnlockArgs, action: DocumentSubcommand) -> Result
                             })
                             .unwrap_or(true)
                 })
-                .context("no stored document field on this item (pass --name when several)")?;
+                .collect();
+            let field = match matches.len() {
+                1 => matches[0],
+                0 => {
+                    return Err(anyhow::anyhow!(
+                        "no stored document field on item '{}'",
+                        it.title
+                    ));
+                }
+                _ => {
+                    return Err(anyhow::anyhow!(
+                        "item '{}' stores {} documents; pass --name to select one",
+                        it.title,
+                        matches.len()
+                    ));
+                }
+            };
             let doc_name = field
                 .get("label")
                 .and_then(|v| v.as_str())
@@ -1322,6 +1352,9 @@ fn agents_rotate(name: &str, path: &std::path::Path) -> Result<String> {
     rand::rng().fill_bytes(&mut bytes);
     let raw_token = format!("pm_{}", hex::encode(bytes));
     table.insert("sha256", toml_edit::value(sha256_hex(&raw_token)));
+    // A hand-maintained legacy block may still carry a plaintext `token` key; rotation
+    // must remove it so the old secret cannot keep authenticating after a restart.
+    table.remove("token");
     save_policy_doc(path, &doc)?;
     Ok(raw_token)
 }
@@ -2422,22 +2455,12 @@ async fn main() -> Result<()> {
             if format != "bitwarden-json" {
                 bail!("unsupported import format '{format}' (expected bitwarden-json)");
             }
+            if !dry_run && unlock.snapshot.is_none() {
+                bail!(
+                    "import requires a local --snapshot for persistence; live --server unlocks are read-only"
+                );
+            }
             let broker = build_unlocked_broker(&unlock).await?;
-            // Import performs writes: require the caller's policy to allow a bulk write once.
-            broker
-                .policy()
-                .authorize(AuthzRequest {
-                    caller: unlock.caller.clone(),
-                    action: "cli_import".into(),
-                    vault: Some(vault.clone()),
-                    item: None,
-                    field: None,
-                    category: None,
-                    tags: vec![],
-                    mode: AccessMode::Write,
-                    capability_token: unlock.lease.clone(),
-                })
-                .await?;
             let content = std::fs::read_to_string(&file)
                 .with_context(|| format!("failed to read {}", file.display()))?;
             let parsed: serde_json::Value =
@@ -2467,11 +2490,13 @@ async fn main() -> Result<()> {
                 .context("export has no items array")?;
             let mut created = 0usize;
             let mut skipped = 0usize;
+            let mut skip_reasons: Vec<serde_json::Value> = Vec::new();
             for item in items {
                 let name = item
                     .get("name")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("imported item");
+                    .unwrap_or("imported item")
+                    .to_string();
                 let category = match item.get("type").and_then(|v| v.as_i64()) {
                     Some(1) => "001", // login
                     Some(2) => "003", // secure note
@@ -2479,9 +2504,19 @@ async fn main() -> Result<()> {
                     Some(4) => "004", // identity
                     _ => {
                         skipped += 1;
+                        skip_reasons.push(json!({ "title": name, "reason": "unsupported type" }));
                         continue;
                     }
                 };
+                // Type-1 records without a login object would import as empty items.
+                if category == "001" && !item.get("login").is_some_and(|l| l.is_object()) {
+                    skipped += 1;
+                    skip_reasons.push(json!({
+                        "title": name,
+                        "reason": "login item has no login object (nothing to import)",
+                    }));
+                    continue;
+                }
                 let folder_tag = item
                     .get("folderId")
                     .and_then(|v| v.as_str())
@@ -2498,57 +2533,156 @@ async fn main() -> Result<()> {
                     tags.push(f);
                 }
                 let mut fields: Vec<NewFieldSpec> = Vec::new();
-                if let Some(login) = item.get("login") {
-                    if let Some(u) = login
-                        .get("username")
-                        .and_then(|v| v.as_str())
-                        .filter(|v| !v.is_empty())
-                    {
-                        fields.push(NewFieldSpec {
-                            id: "username".into(),
-                            label: "username".into(),
-                            value: u.to_string(),
-                            concealed: false,
-                        });
-                    }
-                    if let Some(p) = login
-                        .get("password")
-                        .and_then(|v| v.as_str())
-                        .filter(|v| !v.is_empty())
-                    {
-                        fields.push(NewFieldSpec {
-                            id: "credential".into(),
-                            label: "password".into(),
-                            value: p.to_string(),
-                            concealed: true,
-                        });
-                    }
-                    if let Some(t) = login
-                        .get("totp")
-                        .and_then(|v| v.as_str())
-                        .filter(|v| !v.is_empty())
-                    {
-                        fields.push(NewFieldSpec {
-                            id: "totp".into(),
-                            label: "one-time password".into(),
-                            value: t.to_string(),
-                            concealed: true,
-                        });
-                    }
-                    if let Some(uris) = login.get("uris").and_then(|v| v.as_array()) {
-                        let joined: Vec<String> = uris
-                            .iter()
-                            .filter_map(|u| u.get("uri").and_then(|v| v.as_str()))
-                            .map(|v| v.to_string())
-                            .collect();
-                        if !joined.is_empty() {
-                            fields.push(NewFieldSpec {
-                                id: "uri".into(),
-                                label: "uri".into(),
-                                value: joined.join("\n"),
-                                concealed: false,
-                            });
+                match category {
+                    "001" => {
+                        if let Some(login) = item.get("login") {
+                            if let Some(u) = login
+                                .get("username")
+                                .and_then(|v| v.as_str())
+                                .filter(|v| !v.is_empty())
+                            {
+                                fields.push(NewFieldSpec {
+                                    id: "username".into(),
+                                    label: "username".into(),
+                                    value: u.to_string(),
+                                    concealed: false,
+                                });
+                            }
+                            if let Some(p) = login
+                                .get("password")
+                                .and_then(|v| v.as_str())
+                                .filter(|v| !v.is_empty())
+                            {
+                                fields.push(NewFieldSpec {
+                                    id: "credential".into(),
+                                    label: "password".into(),
+                                    value: p.to_string(),
+                                    concealed: true,
+                                });
+                            }
+                            if let Some(t) = login
+                                .get("totp")
+                                .and_then(|v| v.as_str())
+                                .filter(|v| !v.is_empty())
+                            {
+                                fields.push(NewFieldSpec {
+                                    id: "totp".into(),
+                                    label: "one-time password".into(),
+                                    value: t.to_string(),
+                                    concealed: true,
+                                });
+                            }
+                            if let Some(uris) = login.get("uris").and_then(|v| v.as_array()) {
+                                let joined: Vec<String> = uris
+                                    .iter()
+                                    .filter_map(|u| u.get("uri").and_then(|v| v.as_str()))
+                                    .map(|v| v.to_string())
+                                    .collect();
+                                if !joined.is_empty() {
+                                    fields.push(NewFieldSpec {
+                                        id: "uri".into(),
+                                        label: "uri".into(),
+                                        value: joined.join("\n"),
+                                        concealed: false,
+                                    });
+                                }
+                            }
                         }
+                    }
+                    "002" => {
+                        // Card: number/expiry/cvv as concealed fields, holder/brand as text.
+                        if let Some(card) = item.get("card") {
+                            for (key, id, label, concealed) in [
+                                ("cardholdername", "cardholder", "cardholder", false),
+                                ("brand", "brand", "brand", false),
+                                ("number", "card_number", "card number", true),
+                                ("exp_month", "exp_month", "expiry month", false),
+                                ("exp_year", "exp_year", "expiry year", false),
+                                ("code", "cvv", "cvv", true),
+                            ] {
+                                if let Some(v) = card
+                                    .get(key)
+                                    .and_then(|v| v.as_str())
+                                    .filter(|v| !v.is_empty())
+                                {
+                                    fields.push(NewFieldSpec {
+                                        id: id.into(),
+                                        label: label.into(),
+                                        value: v.to_string(),
+                                        concealed,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    "004" => {
+                        // Identity: flatten scalar identity fields into the notes.
+                        if let Some(identity) = item.get("identity") {
+                            let mut lines: Vec<String> = Vec::new();
+                            for key in [
+                                "fullName",
+                                "address1",
+                                "address2",
+                                "city",
+                                "state",
+                                "postalCode",
+                                "country",
+                                "phone",
+                                "email",
+                                "ssn",
+                                "passportNumber",
+                                "licenseNumber",
+                            ] {
+                                if let Some(v) = identity
+                                    .get(key)
+                                    .and_then(|v| v.as_str())
+                                    .filter(|v| !v.is_empty())
+                                {
+                                    lines.push(format!("{key}: {v}"));
+                                }
+                            }
+                            if !lines.is_empty() {
+                                let existing = item
+                                    .get("notes")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or_default()
+                                    .to_string();
+                                let merged = if existing.is_empty() {
+                                    lines.join("\n")
+                                } else {
+                                    format!("{existing}\n\n{}", lines.join("\n"))
+                                };
+                                // Replace `notes` below by pushing into it via the notes var.
+                                fields.push(NewFieldSpec {
+                                    id: "identity_details".into(),
+                                    label: "identity details".into(),
+                                    value: merged,
+                                    concealed: false,
+                                });
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                // Custom fields: name/value pairs (hidden fields stay concealed).
+                if let Some(custom) = item.get("fields").and_then(|f| f.as_array()) {
+                    for f in custom {
+                        let Some(fname) = f.get("name").and_then(|v| v.as_str()) else {
+                            continue;
+                        };
+                        if fname.is_empty() {
+                            continue;
+                        }
+                        let Some(fvalue) = f.get("value").and_then(|v| v.as_str()) else {
+                            continue;
+                        };
+                        let hidden = f.get("hidden").and_then(|v| v.as_bool()).unwrap_or(false);
+                        fields.push(NewFieldSpec {
+                            id: format!("custom_{}", fname.replace(" ", "_")),
+                            label: fname.to_string(),
+                            value: fvalue.to_string(),
+                            concealed: hidden,
+                        });
                     }
                 }
                 let notes = item
@@ -2566,8 +2700,25 @@ async fn main() -> Result<()> {
                     );
                     continue;
                 }
+                // Per-item authorization so category/tag-scoped deny rules apply to each
+                // imported record, not just to the bulk operation.
                 broker
-                    .create_item(&vault, name, category, fields, notes, tags.clone())
+                    .policy()
+                    .authorize(AuthzRequest {
+                        caller: unlock.caller.clone(),
+                        action: "cli_import_item".into(),
+                        vault: Some(vault.clone()),
+                        item: Some(name.clone()),
+                        field: None,
+                        category: Some(category.to_string()),
+                        tags: tags.clone(),
+                        mode: AccessMode::Write,
+                        capability_token: unlock.lease.clone(),
+                    })
+                    .await
+                    .with_context(|| format!("policy denied import of item '{name}'"))?;
+                broker
+                    .create_item(&vault, &name, category, fields, notes, tags.clone())
                     .await
                     .with_context(|| format!("failed to import item '{name}'"))?;
                 created += 1;
@@ -2580,6 +2731,7 @@ async fn main() -> Result<()> {
                 serde_json::to_string_pretty(&json!({
                     "imported": created,
                     "skipped": skipped,
+                    "skipped_items": skip_reasons,
                     "vault": vault,
                     "dry_run": dry_run,
                 }))?

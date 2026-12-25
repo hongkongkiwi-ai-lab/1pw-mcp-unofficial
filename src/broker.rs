@@ -249,15 +249,22 @@ impl VaultBroker {
 
     /// Stable per-account device UUID so the upstream server sees a consistent device across
     /// syncs (1Password/Bitwarden flag devices that change identity on every login).
-    fn persistent_device_id(email: &str) -> String {
-        // Persist only under the user's home dir (never world-writable /tmp); refuse to
-        // persist when HOME is unknown rather than risk a predictable global path.
-        let Some(home) = std::env::var_os("HOME") else {
+    fn persistent_device_id(email: &str, server_url: &str) -> String {
+        // Persist only under the user's home dir (HOME on Unix, USERPROFILE on Windows);
+        // never world-writable /tmp. Without a home dir we degrade to a throwaway UUID.
+        let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+        let Some(home) = home else {
             return uuid::Uuid::new_v4().to_string();
         };
         let dir = std::path::PathBuf::from(home).join(".password-manager-mcp");
         let _ = std::fs::create_dir_all(&dir);
-        let digest = crate::auth::sha256_hex(email);
+        // Key on normalized email + server origin: the same email on two servers (or with
+        // different casing) must not share a device identity.
+        let digest = crate::auth::sha256_hex(&format!(
+            "{}|{}",
+            email.trim().to_ascii_lowercase(),
+            server_url.to_ascii_lowercase()
+        ));
         let file = dir.join(format!("device-{}.uuid", &digest[..16]));
         if let Ok(existing) = std::fs::read_to_string(&file) {
             let trimmed = existing.trim().to_string();
@@ -266,9 +273,39 @@ impl VaultBroker {
             }
         }
         let id = uuid::Uuid::new_v4().to_string();
-        // Best-effort persistence; a throwaway id is only a UX/anti-fraud degradation.
-        // Atomic 0600 write (create_new + rename): symlink-safe, no partial file, no 0644 window.
-        let _ = crate::store::write_atomic_0600(&file, id.as_bytes());
+        // Race-safe exclusive create: concurrent first unlocks re-read the winner's UUID
+        // instead of each minting a different one. Atomic 0600 (symlink-safe, no 0644 window).
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&file)
+                .and_then(|mut f| {
+                    f.write_all(id.as_bytes())?;
+                    f.sync_all()
+                }) {
+                Ok(()) => return id,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if let Ok(existing) = std::fs::read_to_string(&file) {
+                        let trimmed = existing.trim().to_string();
+                        if trimmed.len() == 36
+                            && trimmed.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+                        {
+                            return trimmed;
+                        }
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = std::fs::write(&file, &id);
+        }
         id
     }
 
@@ -286,7 +323,7 @@ impl VaultBroker {
             crate::protocol::bitwarden::BitwardenEndpoints::resolve(server_url, None, None);
         let mut client = BitwardenClient::new(endpoints.clone());
         let kdf = client.prelogin(email).await?;
-        let device_id = Self::persistent_device_id(email);
+        let device_id = Self::persistent_device_id(email, endpoints.server_url.as_str());
         client
             .login_password(
                 email,
@@ -1138,19 +1175,96 @@ pub fn health_report(items: &[DecryptedItem]) -> Vec<ItemHealthFinding> {
 
 /// The item's primary secret: first CONCEALED field value (password/credential style).
 fn extract_primary_secret(it: &DecryptedItem) -> Option<String> {
+    // Never treat keys, documents, or OTP seeds as the account password.
+    let excluded = |id: &str, label: &str| {
+        let l = label.to_ascii_lowercase();
+        id.starts_with("pm_document")
+            || matches!(id, "totp" | "otp" | "private_key" | "public_key")
+            || l.contains("one-time password")
+            || l.contains("totp")
+    };
+    let concealed_value = |f: &Value| -> Option<String> {
+        if f.get("type").and_then(|t| t.as_str()) != Some("CONCEALED") {
+            return None;
+        }
+        f.get("value")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
     let fields = it.details.get("fields")?.as_array()?;
+    fn id_of(f: &Value) -> &str {
+        f.get("id").and_then(|v| v.as_str()).unwrap_or_default()
+    }
+    fn label_of(f: &Value) -> &str {
+        f.get("label").and_then(|v| v.as_str()).unwrap_or_default()
+    }
+    fn designation_of(f: &Value) -> &str {
+        f.get("designation")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+    }
+
+    // 1. Native B5 password designation.
+    if let Some(v) = fields
+        .iter()
+        .find(|f| designation_of(f) == "PASSWORD" && !excluded(id_of(f), label_of(f)))
+        .and_then(concealed_value)
+    {
+        return Some(v);
+    }
+    // 2. Conventional password/credential ids and labels.
+    if let Some(v) = fields
+        .iter()
+        .find(|f| {
+            let id = id_of(f);
+            let label = label_of(f).to_ascii_lowercase();
+            !excluded(id, &label)
+                && (matches!(id, "password" | "credential" | "passphrase")
+                    || label.contains("password")
+                    || label.contains("passphrase"))
+        })
+        .and_then(concealed_value)
+    {
+        return Some(v);
+    }
+    // 3. Fields nested in sections (B5 section layout).
+    if let Some(sections) = it.details.get("sections").and_then(|s| s.as_array()) {
+        for section in sections {
+            if let Some(section_fields) = section.get("fields").and_then(|f| f.as_array()) {
+                for f in section_fields {
+                    let id = f.get("id").and_then(|v| v.as_str()).unwrap_or_default();
+                    let label = f
+                        .get("label")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    let value = f
+                        .get("value")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    if f.get("type").and_then(|t| t.as_str()) == Some("CONCEALED")
+                        && value.is_some()
+                        && !excluded(id, &label)
+                        && (matches!(id, "password" | "credential")
+                            || label.to_ascii_lowercase().contains("password"))
+                    {
+                        return value;
+                    }
+                }
+            }
+        }
+    }
+    // 4. First remaining non-excluded CONCEALED field as a fallback.
     fields
         .iter()
         .find(|f| {
-            f.get("type").and_then(|t| t.as_str()) == Some("CONCEALED")
-                && f.get("value")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|s| !s.is_empty())
-                && f.get("id").and_then(|v| v.as_str()) != Some("private_key")
-                && f.get("id").and_then(|v| v.as_str()) != Some("public_key")
+            let id = id_of(f);
+            let label = label_of(f);
+            !excluded(id, label) && concealed_value(f).is_some()
         })
-        .and_then(|f| f.get("value").and_then(|v| v.as_str()))
-        .map(str::to_string)
+        .and_then(concealed_value)
 }
 
 /// Weakness heuristics: length and charset variety.
@@ -1164,7 +1278,7 @@ fn weakness_reasons(secret: &str) -> Option<Vec<String>> {
         + usize::from(has_upper)
         + usize::from(has_digit)
         + usize::from(has_symbol);
-    if secret.len() < 12 {
+    if secret.chars().count() < 12 {
         reasons.push("weak: shorter than 12 characters".into());
     }
     if variety <= 2 {
@@ -1180,17 +1294,20 @@ fn weakness_reasons(secret: &str) -> Option<Vec<String>> {
 /// Days since the last rotation recorded in `passwordHistory` (None when unknown).
 fn rotation_age_days(it: &DecryptedItem) -> Option<u64> {
     let history = it.details.get("passwordHistory")?.as_array()?;
+    let now = jiff::Timestamp::now();
     let last = history
         .iter()
         .filter_map(|h| {
-            h.get("updatedAt")
-                .or_else(|| h.get("time"))
-                .and_then(|v| v.as_str())
-                .and_then(|s| s.parse::<jiff::Timestamp>().ok())
+            let updated = h.get("updatedAt").or_else(|| h.get("time"))?;
+            // Numeric Unix seconds (native broker rotations) or RFC-3339 strings (exports).
+            if let Some(secs) = updated.as_i64() {
+                return jiff::Timestamp::from_second(secs).ok();
+            }
+            updated.as_str()?.parse::<jiff::Timestamp>().ok()
         })
         .max()?;
-    let now = jiff::Timestamp::now();
-    Some(((now - last).as_secs() / 86_400) as u64)
+    let secs = (now - last).as_secs().max(0); // future timestamps clamp to zero days
+    Some((secs / 86_400) as u64)
 }
 
 #[cfg(test)]
@@ -1246,5 +1363,83 @@ mod health_tests {
             "no secret values in findings"
         );
         let _ = reused;
+    }
+}
+
+#[cfg(test)]
+mod health_secret_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn make_item(details: serde_json::Value) -> DecryptedItem {
+        DecryptedItem {
+            uuid: "u".into(),
+            vault_uuid: "v".into(),
+            category_uuid: "001".into(),
+            title: "t".into(),
+            overview: json!({}),
+            details,
+            account: None,
+            provider: None,
+        }
+    }
+
+    #[test]
+    fn prefers_designation_and_excludes_keys_docs_otp() {
+        // designation PASSWORD beats an earlier unrelated concealed field.
+        let with_designation = make_item(json!({ "fields": [
+            { "id": "api_key", "type": "CONCEALED", "value": "sk-first-field" },
+            { "id": "password", "type": "CONCEALED", "value": "the-real-password", "designation": "PASSWORD" },
+        ]}));
+        assert_eq!(
+            extract_primary_secret(&with_designation).as_deref(),
+            Some("the-real-password")
+        );
+        // OTP seeds are never treated as the password.
+        let with_totp = make_item(json!({ "fields": [
+            { "id": "totp", "type": "CONCEALED", "value": "otpauth://totp/x?secret=AAA" },
+        ]}));
+        assert_eq!(extract_primary_secret(&with_totp), None);
+        // Stored documents are never evaluated as passwords.
+        let with_doc = make_item(json!({ "fields": [
+            { "id": "pm_document_f.txt", "label": "f.txt", "type": "CONCEALED", "value": "aGVsbG8=" },
+        ]}));
+        assert_eq!(extract_primary_secret(&with_doc), None);
+        // Section-nested password fields are found.
+        let with_section = make_item(json!({
+            "fields": [],
+            "sections": [ { "fields": [
+                { "id": "password", "label": "password", "type": "CONCEALED", "value": "section-password-value" },
+            ]}],
+        }));
+        assert_eq!(
+            extract_primary_secret(&with_section).as_deref(),
+            Some("section-password-value")
+        );
+    }
+
+    #[test]
+    fn rotation_age_handles_numeric_and_future_timestamps() {
+        let now = jiff::Timestamp::now();
+        let stale = now - jiff::Span::new().seconds(400 * 86_400);
+        let recent = now - jiff::Span::new().seconds(2 * 86_400);
+        let future = now + jiff::Span::new().seconds(2 * 86_400);
+        let item = |entries: serde_json::Value| make_item(json!({ "passwordHistory": entries }));
+        // Native broker rotations write numeric Unix seconds.
+        let numeric = item(json!([
+            { "time": stale.as_second() },
+            { "time": recent.as_second() },
+        ]));
+        assert_eq!(
+            rotation_age_days(&numeric),
+            Some(2),
+            "recent numeric rotation wins"
+        );
+        // Future timestamps clamp to zero days (never wrap to a huge u64).
+        let future_item = item(json!([ { "time": future.as_second() } ]));
+        assert_eq!(rotation_age_days(&future_item), Some(0));
+        // RFC-3339 strings still parse.
+        let string_ts = item(json!([ { "updatedAt": stale.to_string() } ]));
+        assert_eq!(rotation_age_days(&string_ts), Some(400));
     }
 }

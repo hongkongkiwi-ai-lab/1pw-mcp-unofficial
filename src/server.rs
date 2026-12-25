@@ -753,7 +753,7 @@ async fn api_items(
         .skip(params.offset.unwrap_or(0))
         .take(params.limit.map(|l| l.min(1000)).unwrap_or(usize::MAX))
         .collect();
-    if params.limit.is_some() || params.offset.unwrap_or(0) > 0 {
+    if params.limit.is_some() || params.offset.is_some() {
         Ok(Json(json!({
             "items": page,
             "total": total,
@@ -1539,6 +1539,14 @@ async fn mcp_http(
             continue;
         };
         let is_initialize = req.method == "initialize";
+        let is_lock_tool = req.method == "tools/call"
+            && req
+                .params
+                .as_ref()
+                .and_then(|p| p.get("name"))
+                .and_then(|v| v.as_str())
+                .map(|n| n == "op_lock" || n == "pm_lock")
+                .unwrap_or(false);
         if let Some(resp) = handle_mcp_request_with_auth(
             &state.broker,
             req,
@@ -1549,6 +1557,13 @@ async fn mcp_http(
         .await
         {
             responses.push(resp);
+        }
+        if is_lock_tool {
+            // Tool-level Kill Switch: notify SSE subscribers that tool availability changed.
+            let _ = state.mcp_events.send(json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/tools/list_changed"
+            }));
         }
         if is_initialize && new_session.is_none() {
             let session_id = format!("mcp_{}", uuid::Uuid::new_v4().simple());

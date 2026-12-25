@@ -82,6 +82,8 @@ jobs:
 
       - name: Install cargo-auditable (embeds a dependency SBOM in the binary)
         uses: taiki-e/install-action@28a0d61e3ae07a4ef85199c7f350b69fa59f8d3e # cargo-auditable
+        with:
+          tool: cargo-auditable
 
       - name: Build release binary (with embedded SBOM)
         run: cargo auditable build --release --locked --target ${{ matrix.target }}
@@ -264,14 +266,15 @@ jobs:
 
       - name: Install cosign (keyless signing)
         uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
-        continue-on-error: true
 
-      - name: Sign SHA256SUMS (keyless, GitHub OIDC)
+      - name: Sign SHA256SUMS (keyless, GitHub OIDC; publication fails if signing fails)
         if: hashFiles('artifacts/SHA256SUMS') != ''
-        continue-on-error: true
         run: |
-          cosign sign-blob --yes --upload=false --output-signature artifacts/SHA256SUMS.sig artifacts/SHA256SUMS
-          echo "SHA256SUMS signed keylessly (signature: artifacts/SHA256SUMS.sig)"
+          cosign sign-blob --yes --upload=false \
+            --output-signature artifacts/SHA256SUMS.sig \
+            --bundle artifacts/SHA256SUMS.bundle \
+            artifacts/SHA256SUMS
+          echo "SHA256SUMS signed keylessly (signature + verification bundle published)"
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3
@@ -280,6 +283,7 @@ jobs:
           files: |
             artifacts/password-manager-mcp-*
             artifacts/SHA256SUMS.sig
+            artifacts/SHA256SUMS.bundle
             artifacts/password-manager-mcp.scoop.json
             artifacts/SHA256SUMS
             artifacts/checksums.txt

@@ -304,26 +304,48 @@ pub fn write_atomic_0600(path: &Path, bytes: &[u8]) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)
-            .map_err(|e| {
-                crate::error::OpError::Protocol(format!("failed to create temp file: {e}"))
-            })?;
-        f.write_all(bytes).map_err(|e| {
-            crate::error::OpError::Protocol(format!("failed to write temp file: {e}"))
-        })?;
-        f.sync_all().map_err(|e| {
-            crate::error::OpError::Protocol(format!("failed to sync temp file: {e}"))
-        })?;
+        let write_result = (|| -> std::io::Result<()> {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            f.write_all(bytes)?;
+            f.sync_all()
+        })();
+        if let Err(e) = write_result {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(crate::error::OpError::Protocol(format!(
+                "failed to write temp file: {e}"
+            )));
+        }
     }
     #[cfg(not(unix))]
-    std::fs::write(&tmp, bytes)
-        .map_err(|e| crate::error::OpError::Protocol(format!("write failed: {e}")))?;
-    std::fs::rename(&tmp, path).map_err(|e| {
-        crate::error::OpError::Protocol(format!("failed to finalize {}: {e}", path.display()))
-    })?;
+    {
+        // Exclusive creation (no clobber); Windows ACLs inherit the parent dir's user
+        // permissions, which is the best available without the windows-rs ACL APIs.
+        let write_result = (|| -> std::io::Result<()> {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)?;
+            f.write_all(bytes)
+        })();
+        if let Err(e) = write_result {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(crate::error::OpError::Protocol(format!(
+                "failed to write temp file: {e}"
+            )));
+        }
+    }
+    // Never leave a plaintext temp file behind on a failed finalize.
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(crate::error::OpError::Protocol(format!(
+            "failed to finalize {}: {e}",
+            path.display()
+        )));
+    }
     Ok(())
 }

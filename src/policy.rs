@@ -1644,28 +1644,28 @@ async fn prompt_linux_dialog(
         sanitize_dialog_text(req.item.as_deref().unwrap_or("*")),
         sanitize_dialog_text(req.field.as_deref().unwrap_or("*"))
     );
-    // zenity returns exit code 0 for the clicked button text on stdout.
-    if let Ok(out) = dialog_command("/usr/bin/zenity")
+    // zenity: OK prints nothing and exits 0; --extra-button prints the button text and exits
+    // non-zero. Termination/signal and failed exec print nothing non-affirmative -> Deny.
+    let mut zenity = dialog_command("/usr/bin/zenity")
         .arg("--question")
         .arg("--no-markup")
         .arg("--title=password-manager-mcp Approval")
         .arg(format!("--text={msg}"))
-        .arg(if allow_session {
-            "--extra-button=Approve Session"
-        } else {
-            "--extra-button=Approve Once"
-        })
         .arg("--ok-label=Approve Once")
-        .arg("--cancel-label=Deny")
-        .output()
-        .await
-    {
+        .arg("--cancel-label=Deny");
+    if allow_session {
+        zenity = zenity.arg("--extra-button=Approve Session");
+    }
+    if let Ok(out) = zenity.output().await {
         let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        return match stdout.as_str() {
-            "Approve Session" if allow_session => ApprovalOutcome::ApproveSession { ttl_secs },
-            _ if out.status.success() => ApprovalOutcome::ApproveOnce,
-            _ => ApprovalOutcome::Deny,
-        };
+        if allow_session && stdout == "Approve Session" {
+            // Extra buttons always exit non-zero; the printed label is the only signal.
+            return ApprovalOutcome::ApproveSession { ttl_secs };
+        }
+        if stdout.is_empty() && out.status.success() {
+            return ApprovalOutcome::ApproveOnce;
+        }
+        return ApprovalOutcome::Deny;
     }
     // kdialog: exit code 0 = yes/ok.
     if let Ok(out) = dialog_command("/usr/bin/kdialog")
@@ -1693,31 +1693,22 @@ async fn prompt_windows_dialog(
     ttl_secs: u64,
 ) -> ApprovalOutcome {
     let allow_session = action == PolicyAction::Session;
-    let buttons = if allow_session {
-        "YesNoCancel"
-    } else {
-        "YesNo"
-    };
+    let buttons = 4u32; // MessageBoxButtons.YesNo — tri-state Cancel must never map to approval
     let msg = format!(
-        "password-manager-mcp approval\nCaller: {}\nMode: {}\nVault: {}\nItem: {}\nField: {}\n\nYes = Approve Once,{} No = Deny{}",
+        "password-manager-mcp approval\nCaller: {}\nMode: {}\nVault: {}\nItem: {}\nField: {}\n\nYes = Approve Once, No = Deny{}",
         sanitize_dialog_text(&req.caller),
         req.mode.as_str(),
         sanitize_dialog_text(req.vault.as_deref().unwrap_or("*")),
         sanitize_dialog_text(req.item.as_deref().unwrap_or("*")),
         sanitize_dialog_text(req.field.as_deref().unwrap_or("*")),
         if allow_session {
-            " Cancel = Approve Session,"
-        } else {
-            ""
-        },
-        if allow_session {
-            " (cancel maps to session)"
+            " (a session lease rides along with this approval)"
         } else {
             ""
         }
     );
     let ps = format!(
-        "Add-Type -AssemblyName System.Windows.Forms; $r = [System.Windows.Forms.MessageBox]::Show('{}', 'password-manager-mcp Approval', 'MessageBoxButtons::{buttons}', 'MessageBoxIcon::Warning'); Write-Output $r",
+        "Add-Type -AssemblyName System.Windows.Forms; $r = [System.Windows.Forms.MessageBox]::Show('{}', 'password-manager-mcp Approval', {buttons}, 48); Write-Output $r",
         msg.replace('\'', "''")
     );
     let powershell = std::env::var("SystemRoot")
@@ -1731,12 +1722,20 @@ async fn prompt_windows_dialog(
     match out {
         Ok(o) if o.status.success() => {
             let choice = String::from_utf8_lossy(&o.stdout).trim().to_string();
-            match choice.as_str() {
-                "Yes" => ApprovalOutcome::ApproveOnce,
-                "Cancel" if allow_session => ApprovalOutcome::ApproveSession { ttl_secs },
-                _ => ApprovalOutcome::Deny,
-            }
+            map_windows_result(&choice, allow_session, ttl_secs)
         }
+        _ => ApprovalOutcome::Deny,
+    }
+}
+
+/// Pure mapping of a Windows MessageBox result to an approval outcome. Only "Yes" grants
+/// approval; Escape, window close (Cancel), No, errors, and unexpected output all Deny.
+/// Session leases ride along with an affirmative Yes, never with a dismissal.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn map_windows_result(choice: &str, allow_session: bool, ttl_secs: u64) -> ApprovalOutcome {
+    match choice {
+        "Yes" if allow_session => ApprovalOutcome::ApproveSession { ttl_secs },
+        "Yes" => ApprovalOutcome::ApproveOnce,
         _ => ApprovalOutcome::Deny,
     }
 }
@@ -2031,5 +2030,41 @@ mod tests {
         // Revoking a capability token JTI blocks reuse immediately
         assert!(engine.revoke_lease(&cap_claims.jti).await);
         assert!(engine.verify_lease_identity(&cap_tok).await.is_err());
+    }
+}
+
+#[cfg(test)]
+mod windows_dialog_tests {
+    use super::*;
+
+    #[test]
+    fn windows_dismissal_never_approves() {
+        // Blocker regression: Escape / window close / No / garbage must deny, never mint
+        // a session lease — even when a session was requested.
+        for choice in ["Cancel", "No", "", "garbage", "null"] {
+            assert!(
+                matches!(map_windows_result(choice, true, 600), ApprovalOutcome::Deny),
+                "choice '{choice}' must deny a session request"
+            );
+            assert!(
+                matches!(
+                    map_windows_result(choice, false, 600),
+                    ApprovalOutcome::Deny
+                ),
+                "choice '{choice}' must deny a once request"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_yes_approves_and_sessions() {
+        assert!(matches!(
+            map_windows_result("Yes", false, 600),
+            ApprovalOutcome::ApproveOnce
+        ));
+        assert!(matches!(
+            map_windows_result("Yes", true, 600),
+            ApprovalOutcome::ApproveSession { ttl_secs: 600 }
+        ));
     }
 }

@@ -69,6 +69,8 @@ jobs:
           git remote set-url origin "https://github.com/${GITHUB_REPOSITORY}.git"
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: taiki-e/install-action@28a0d61e3ae07a4ef85199c7f350b69fa59f8d3e # cargo-audit
+        with:
+          tool: cargo-audit
       - run: cargo generate-lockfile
       # Legacy advisory ignores. Both are resolved in the current dependency tree
       # (rsa 0.10 fixes RUSTSEC-2023-0071; chrono was fully removed for jiff, fixing
