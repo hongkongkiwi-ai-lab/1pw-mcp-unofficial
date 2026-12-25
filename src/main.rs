@@ -394,6 +394,23 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         pin: bool,
     },
+    /// Import items from a Bitwarden JSON export into a vault (secrets stay local)
+    Import {
+        #[command(flatten)]
+        unlock: UnlockArgs,
+        /// Import format (bitwarden-json)
+        #[arg(long, default_value = "bitwarden-json")]
+        format: String,
+        /// Export file to read
+        #[arg(long)]
+        file: PathBuf,
+        /// Target vault (must exist in the snapshot)
+        #[arg(long)]
+        vault: String,
+        /// Preview what would be created without writing
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+    },
     /// Print shell completion scripts (bash, zsh, fish, powershell)
     Completions {
         #[arg(long, default_value = "zsh")]
@@ -2397,6 +2414,164 @@ async fn main() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&outcome)?);
             }
         },
+        Commands::Import {
+            unlock,
+            format,
+            file,
+            vault,
+            dry_run,
+        } => {
+            if format != "bitwarden-json" {
+                bail!("unsupported import format '{format}' (expected bitwarden-json)");
+            }
+            let broker = build_unlocked_broker(&unlock).await?;
+            let content = std::fs::read_to_string(&file)
+                .with_context(|| format!("failed to read {}", file.display()))?;
+            let parsed: serde_json::Value =
+                serde_json::from_str(&content).context("export file is not valid JSON")?;
+            if parsed.get("encrypted").and_then(|v| v.as_bool()) == Some(true) {
+                bail!(
+                    "this export is password-encrypted; export unencrypted JSON from Bitwarden instead"
+                );
+            }
+            let folders: std::collections::HashMap<String, String> = parsed
+                .get("folders")
+                .and_then(|f| f.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|f| {
+                            Some((
+                                f.get("id")?.as_str()?.to_string(),
+                                f.get("name")?.as_str()?.to_string(),
+                            ))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let items = parsed
+                .get("items")
+                .and_then(|i| i.as_array())
+                .context("export has no items array")?;
+            let mut created = 0usize;
+            let mut skipped = 0usize;
+            for item in items {
+                let name = item
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("imported item");
+                let category = match item.get("type").and_then(|v| v.as_i64()) {
+                    Some(1) => "001", // login
+                    Some(2) => "003", // secure note
+                    Some(3) => "002", // card
+                    Some(4) => "004", // identity
+                    _ => {
+                        skipped += 1;
+                        continue;
+                    }
+                };
+                let folder_tag = item
+                    .get("folderId")
+                    .and_then(|v| v.as_str())
+                    .and_then(|id| folders.get(id))
+                    .map(|f| f.to_string());
+                let mut tags: Vec<String> = item
+                    .get("favorite")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                    .then(|| "favorite".to_string())
+                    .into_iter()
+                    .collect();
+                if let Some(f) = folder_tag {
+                    tags.push(f);
+                }
+                let mut fields: Vec<NewFieldSpec> = Vec::new();
+                if let Some(login) = item.get("login") {
+                    if let Some(u) = login
+                        .get("username")
+                        .and_then(|v| v.as_str())
+                        .filter(|v| !v.is_empty())
+                    {
+                        fields.push(NewFieldSpec {
+                            id: "username".into(),
+                            label: "username".into(),
+                            value: u.to_string(),
+                            concealed: false,
+                        });
+                    }
+                    if let Some(p) = login
+                        .get("password")
+                        .and_then(|v| v.as_str())
+                        .filter(|v| !v.is_empty())
+                    {
+                        fields.push(NewFieldSpec {
+                            id: "credential".into(),
+                            label: "password".into(),
+                            value: p.to_string(),
+                            concealed: true,
+                        });
+                    }
+                    if let Some(t) = login
+                        .get("totp")
+                        .and_then(|v| v.as_str())
+                        .filter(|v| !v.is_empty())
+                    {
+                        fields.push(NewFieldSpec {
+                            id: "totp".into(),
+                            label: "one-time password".into(),
+                            value: t.to_string(),
+                            concealed: true,
+                        });
+                    }
+                    if let Some(uris) = login.get("uris").and_then(|v| v.as_array()) {
+                        let joined: Vec<String> = uris
+                            .iter()
+                            .filter_map(|u| u.get("uri").and_then(|v| v.as_str()))
+                            .map(|v| v.to_string())
+                            .collect();
+                        if !joined.is_empty() {
+                            fields.push(NewFieldSpec {
+                                id: "uri".into(),
+                                label: "uri".into(),
+                                value: joined.join("\n"),
+                                concealed: false,
+                            });
+                        }
+                    }
+                }
+                let notes = item
+                    .get("notes")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                if dry_run {
+                    created += 1;
+                    println!(
+                        "{}",
+                        serde_json::to_string(&json!({
+                            "dry_run": true, "title": name, "category": category,
+                            "fields": fields.len(),
+                        }))?
+                    );
+                    continue;
+                }
+                broker
+                    .create_item(&vault, name, category, fields, notes, tags.clone())
+                    .await
+                    .with_context(|| format!("failed to import item '{name}'"))?;
+                created += 1;
+            }
+            if !dry_run {
+                broker.lock_by(&unlock.caller).await;
+            }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "imported": created,
+                    "skipped": skipped,
+                    "vault": vault,
+                    "dry_run": dry_run,
+                }))?
+            );
+        }
         Commands::Document { unlock, action } => {
             run_document(&unlock, action).await?;
         }
