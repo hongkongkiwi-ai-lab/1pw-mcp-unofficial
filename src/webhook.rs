@@ -244,13 +244,9 @@ pub fn is_safe_webhook_url(url: &str) -> bool {
         return !is_blocked_ip(ip);
     }
     // Reject decimal/hex/octal obfuscated IPv4 hostnames (e.g. 2852039166 or 0x7f000001)
-    if host.chars().all(|c| c.is_ascii_digit() || c == '.')
+    !(host.chars().all(|c| c.is_ascii_digit() || c == '.')
         || host.starts_with("0x")
-        || host.starts_with("0X")
-    {
-        return false;
-    }
-    true
+        || host.starts_with("0X"))
 }
 
 /// Validate an outbound URL statically AND via DNS resolution, returning pinned socket addresses.
