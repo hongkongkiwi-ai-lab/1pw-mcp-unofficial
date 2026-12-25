@@ -247,6 +247,27 @@ impl VaultBroker {
         Ok(summary)
     }
 
+    /// Stable per-account device UUID so the upstream server sees a consistent device across
+    /// syncs (1Password/Bitwarden flag devices that change identity on every login).
+    fn persistent_device_id(email: &str) -> String {
+        let dir = std::env::var_os("HOME")
+            .map(|h| std::path::PathBuf::from(h).join(".password-manager-mcp"))
+            .unwrap_or_else(|| std::path::PathBuf::from("/tmp"));
+        let _ = std::fs::create_dir_all(&dir);
+        let digest = crate::auth::sha256_hex(email);
+        let file = dir.join(format!("device-{}.uuid", &digest[..16]));
+        if let Ok(existing) = std::fs::read_to_string(&file) {
+            let trimmed = existing.trim().to_string();
+            if trimmed.len() == 36 && trimmed.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
+                return trimmed;
+            }
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        // Best-effort persistence; a throwaway id is only a UX/anti-fraud degradation.
+        let _ = std::fs::write(&file, &id);
+        id
+    }
+
     /// Unlock a named Bitwarden (official cloud or self-hosted / Vaultwarden) account via live API.
     pub async fn unlock_bitwarden_live(
         &self,
@@ -261,7 +282,7 @@ impl VaultBroker {
             crate::protocol::bitwarden::BitwardenEndpoints::resolve(server_url, None, None);
         let mut client = BitwardenClient::new(endpoints.clone());
         let kdf = client.prelogin(email).await?;
-        let device_id = uuid::Uuid::new_v4().to_string();
+        let device_id = Self::persistent_device_id(email);
         client
             .login_password(
                 email,
