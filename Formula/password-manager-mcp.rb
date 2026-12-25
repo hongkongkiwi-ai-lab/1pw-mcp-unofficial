@@ -1,7 +1,7 @@
 class PasswordManagerMcp < Formula
   desc "Self-hosted multi-provider password manager MCP broker (1Password B5 + Bitwarden)"
   homepage "https://github.com/hongkongkiwi-ai-lab/password-manager-mcp"
-  version "0.4.0"
+  version "0.5.0"
   license "MIT"
 
   livecheck do
@@ -18,22 +18,22 @@ class PasswordManagerMcp < Formula
   # (release-published dispatch + daily auto-update); they are placeholders between releases.
   on_macos do
     on_arm do
-      url "https://github.com/hongkongkiwi-ai-lab/password-manager-mcp/releases/download/v0.4.0/password-manager-mcp-v0.4.0-aarch64-apple-darwin.tar.gz"
+      url "https://github.com/hongkongkiwi-ai-lab/password-manager-mcp/releases/download/v0.5.0/password-manager-mcp-v0.5.0-aarch64-apple-darwin.tar.gz"
       sha256 "0000000000000000000000000000000000000000000000000000000000000000"
     end
     on_intel do
-      url "https://github.com/hongkongkiwi-ai-lab/password-manager-mcp/releases/download/v0.4.0/password-manager-mcp-v0.4.0-x86_64-apple-darwin.tar.gz"
+      url "https://github.com/hongkongkiwi-ai-lab/password-manager-mcp/releases/download/v0.5.0/password-manager-mcp-v0.5.0-x86_64-apple-darwin.tar.gz"
       sha256 "0000000000000000000000000000000000000000000000000000000000000000"
     end
   end
 
   on_linux do
     on_arm do
-      url "https://github.com/hongkongkiwi-ai-lab/password-manager-mcp/releases/download/v0.4.0/password-manager-mcp-v0.4.0-aarch64-unknown-linux-gnu.tar.gz"
+      url "https://github.com/hongkongkiwi-ai-lab/password-manager-mcp/releases/download/v0.5.0/password-manager-mcp-v0.5.0-aarch64-unknown-linux-gnu.tar.gz"
       sha256 "0000000000000000000000000000000000000000000000000000000000000000"
     end
     on_intel do
-      url "https://github.com/hongkongkiwi-ai-lab/password-manager-mcp/releases/download/v0.4.0/password-manager-mcp-v0.4.0-x86_64-unknown-linux-gnu.tar.gz"
+      url "https://github.com/hongkongkiwi-ai-lab/password-manager-mcp/releases/download/v0.5.0/password-manager-mcp-v0.5.0-x86_64-unknown-linux-gnu.tar.gz"
       sha256 "0000000000000000000000000000000000000000000000000000000000000000"
     end
   end
