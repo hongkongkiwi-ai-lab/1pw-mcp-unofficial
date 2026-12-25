@@ -5,7 +5,6 @@ edition = "2024"
 description = "Unofficial self-hosted generic password manager client and MCP secret broker supporting 1Password (B5 / 2SKD / SRP-4096) and Bitwarden (official cloud & self-hosted / Vaultwarden) with multi-account support"
 license = "MIT"
 repository = "https://github.com/hongkongkiwi-ai-lab/password-manager-mcp"
-homepage = "https://github.com/hongkongkiwi-ai-lab/password-manager-mcp"
 readme = "README.md"
 keywords = ["password-manager", "1password", "bitwarden", "vaultwarden", "mcp"]
 categories = ["command-line-utilities", "cryptography"]
@@ -29,6 +28,9 @@ cbc = { version = "0.1", features = ["alloc"] }
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4.5", features = ["derive", "env"] }
 clap_complete = "4.5"
+signature = "2"
+ssh-key = { version = "0.6", features = ["ed25519", "rsa"] }
+ed25519-dalek = "2"
 hex = "0.4"
 hkdf = "0.12"
 hmac = "0.12"

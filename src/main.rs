@@ -321,6 +321,14 @@ enum Commands {
         #[arg(long)]
         reveal: bool,
     },
+    /// Run an in-process SSH agent (SSH_AUTH_SOCK) that signs with vault SSH keys without exposing private key bytes
+    SshAgent {
+        #[command(flatten)]
+        unlock: UnlockArgs,
+        /// Unix socket path to listen on (default ~/.password-manager-mcp/agent.sock)
+        #[arg(long, env = "OP1_SSH_AGENT_SOCKET")]
+        socket: Option<PathBuf>,
+    },
     /// Blind secret injection: resolve `op://<vault>/<item>/<field>` env vars and exec a command
     Run {
         #[command(flatten)]
@@ -1652,6 +1660,25 @@ async fn main() -> Result<()> {
             poll_secs,
         } => {
             run_tray(&endpoint, token.as_deref(), poll_secs)?;
+        }
+        Commands::SshAgent { unlock, socket } => {
+            if unlock.daemon_client()?.is_some() {
+                bail!(
+                    "--daemon is not supported for ssh-agent; run `password-manager-mcp ssh-agent` with a local --snapshot/--server unlock so key material never leaves this process"
+                );
+            }
+            let broker = build_unlocked_broker(&unlock).await?;
+            let default_socket = default_state_dir()
+                .unwrap_or_else(|| PathBuf::from("/tmp"))
+                .join("agent.sock");
+            let socket = socket.unwrap_or(default_socket);
+            password_manager_mcp::sshagent::run_ssh_agent(
+                broker,
+                unlock.caller.clone(),
+                unlock.lease.clone(),
+                &socket,
+            )
+            .await?;
         }
         Commands::McpStdio { unlock } => {
             if let Some(client) = unlock.daemon_client()? {

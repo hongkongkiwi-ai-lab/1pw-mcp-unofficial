@@ -58,6 +58,7 @@ impl Drop for Keyring {
 
 impl Keyring {
     pub fn insert_sym(&mut self, kid: impl Into<String>, key: [u8; 32]) {
+        crate::crypto::mlock_best_effort(&key);
         self.sym_keys.insert(kid.into(), key);
     }
 

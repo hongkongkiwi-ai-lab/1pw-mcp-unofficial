@@ -334,6 +334,22 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "op_ssh_sign",
+            "description": "Sign an SSH challenge (SSH agent protocol signature blob, base64) with a vault SSH key WITHOUT exposing private key material. Requires ssh_sign policy mode.",
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "item": { "type": "string", "description": "SSH Key item UUID or exact title" },
+                    "vault": { "type": "string", "description": "Optional vault UUID or name" },
+                    "data": { "type": "string", "description": "Challenge bytes to sign, base64-encoded" },
+                    "rsa_sha2_512": { "type": "boolean", "description": "For RSA keys: use rsa-sha2-512 instead of rsa-sha2-256 (default false)" }
+                },
+                "required": ["item", "data"],
+                "additionalProperties": false
+            }
+        },
+        {
             "name": "op_list_leases",
             "description": "List active scoped session leases in the broker.",
             "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
@@ -419,6 +435,11 @@ fn tool_definitions() -> Value {
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
         }
     ])
+}
+
+/// Allowed vaults of an optional authenticated identity (empty slice = unrestricted).
+fn auth_identity_vaults(auth_id: Option<&AuthIdentity>) -> &[String] {
+    auth_id.map(|a| a.allowed_vaults.as_slice()).unwrap_or(&[])
 }
 
 fn check_auth_scope(
@@ -1019,6 +1040,54 @@ async fn dispatch_tool(
                 "categoryUuid": item.category_uuid,
                 "tags": item_tags(&item),
                 "notes": note
+            }))
+        }
+        "op_ssh_sign" => {
+            use base64::Engine as _;
+            let item_id = args
+                .get("item")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "missing required argument 'item'".to_string())?;
+            let vault = args.get("vault").and_then(|v| v.as_str());
+            let data_b64 = args
+                .get("data")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "missing required argument 'data'".to_string())?;
+            let use_512 = args
+                .get("rsa_sha2_512")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let data = base64::engine::general_purpose::STANDARD
+                .decode(data_b64.trim())
+                .map_err(|e| format!("invalid base64 in 'data': {e}"))?;
+            let item_obj = broker
+                .get_item_scoped(item_id, vault, auth_identity_vaults(auth_id))
+                .await
+                .map_err(|e| e.to_string())?;
+            let pub_pem = extract_field(&item_obj, "public_key")
+                .ok_or_else(|| "item has no public_key field".to_string())?;
+            let blob = crate::sshagent::public_key_blob(&pub_pem)
+                .ok_or_else(|| "item public_key is not a supported SSH public key".to_string())?;
+            let flags = if use_512 {
+                crate::sshagent::SSH_AGENT_RSA_SHA2_512
+            } else {
+                crate::sshagent::SSH_AGENT_RSA_SHA2_256
+            };
+            let sig = crate::sshagent::sign_identity(
+                broker,
+                caller,
+                capability_token,
+                &blob,
+                &data,
+                flags,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            Ok(json!({
+                "item": item_obj.title,
+                "uuid": item_obj.uuid,
+                "algorithm": crate::sshagent::identity_algorithm(&pub_pem).unwrap_or("unknown"),
+                "signature_blob": base64::engine::general_purpose::STANDARD.encode(&sig),
             }))
         }
         "op_get_ssh_key" => {

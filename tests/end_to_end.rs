@@ -1445,3 +1445,119 @@ async fn revoked_jti_persistence_and_policy_dry_run() {
     assert_eq!(outcome.matched_rule, "default");
     assert!(!outcome.risk_reasons.is_empty());
 }
+
+#[tokio::test]
+async fn ssh_agent_lists_and_signs_without_exposing_private_key() {
+    use base64::Engine as _;
+    use ed25519_dalek::{Signer as _, Verifier as _};
+    use password_manager_mcp::policy::{PolicyConfig, PolicyEngine};
+    use password_manager_mcp::risk::{GuardrailProfile, RiskConfig};
+    use password_manager_mcp::sshagent;
+    use ssh_key::private::{Ed25519Keypair, Ed25519PrivateKey, KeypairData};
+    use ssh_key::{LineEnding, PrivateKey};
+    // Ed25519PublicKey lives under ssh_key::public
+    use ssh_key::public::Ed25519PublicKey;
+
+    // Real Ed25519 keypair, stored in OpenSSH PEM format like 1Password does.
+    let signing = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
+    let verifying = signing.verifying_key();
+    let kp = Ed25519Keypair {
+        public: Ed25519PublicKey(verifying.to_bytes()),
+        private: Ed25519PrivateKey::from_bytes(&signing.to_bytes()),
+    };
+    let pem = PrivateKey::new(KeypairData::Ed25519(kp), "agent-test")
+        .unwrap()
+        .to_openssh(LineEnding::LF)
+        .unwrap()
+        .to_string();
+    assert!(pem.starts_with("-----BEGIN OPENSSH PRIVATE KEY-----"));
+    // OpenSSH format: base64 of the wire blob (string "ssh-ed25519" + string pubkey bytes)
+    let mut wire = Vec::new();
+    wire.extend_from_slice(&11u32.to_be_bytes());
+    wire.extend_from_slice(b"ssh-ed25519");
+    wire.extend_from_slice(&32u32.to_be_bytes());
+    wire.extend_from_slice(&verifying.to_bytes());
+    let pub_pem = format!(
+        "ssh-ed25519 {} agent-test",
+        base64::engine::general_purpose::STANDARD.encode(wire)
+    );
+
+    let engine = PolicyEngine::new(
+        PolicyConfig {
+            risk: RiskConfig {
+                profile: GuardrailProfile::Auto,
+                ..RiskConfig::default()
+            },
+            ..PolicyConfig::default()
+        },
+        password_manager_mcp::audit::AuditLogger::in_memory(),
+        None,
+    );
+    let sk = SecretKey::generate();
+    let snap = EncryptedSnapshot::create_demo(
+        "agent@example.com",
+        "correct-horse-battery-staple",
+        &sk,
+        1_000,
+    )
+    .unwrap();
+    let auk = AccountUnlockKey::new("agent@example.com", "correct-horse-battery-staple", sk);
+    let broker = VaultBroker::with_policy(vec!["Dev-Agents".into()], None, engine);
+    broker
+        .unlock_from_snapshot(&auk, &snap, "agent-test")
+        .await
+        .unwrap();
+
+    let created = broker
+        .create_item(
+            "Dev-Agents",
+            "Agent Test Key",
+            "114",
+            vec![
+                password_manager_mcp::broker::NewFieldSpec {
+                    id: "public_key".into(),
+                    label: "public key".into(),
+                    value: pub_pem.clone(),
+                    concealed: false,
+                },
+                password_manager_mcp::broker::NewFieldSpec {
+                    id: "private_key".into(),
+                    label: "private key".into(),
+                    value: pem.clone(),
+                    concealed: true,
+                },
+            ],
+            None,
+            vec![],
+        )
+        .await
+        .unwrap();
+    assert_eq!(created.title, "Agent Test Key");
+
+    // 1. Identity listing (metadata mode) exposes only the public blob + title.
+    let identities = sshagent::list_identities(&broker).await.unwrap();
+    let mine = identities
+        .iter()
+        .find(|i| i.title == "Agent Test Key")
+        .expect("identity listed");
+    assert_eq!(mine.algorithm, "ssh-ed25519");
+    assert_eq!(mine.blob, sshagent::public_key_blob(&pub_pem).unwrap());
+
+    // 2. Signing under ssh_sign mode returns a valid signature over the challenge.
+    let challenge = b"ssh-signature-challenge-bytes";
+    let blob = sshagent::public_key_blob(&pub_pem).unwrap();
+    let sig = sshagent::sign_identity(&broker, "agent-cli", None, &blob, challenge, 0)
+        .await
+        .unwrap();
+    // <string algo><string sig>
+    assert_eq!(&sig[4..15], b"ssh-ed25519");
+    let sig_len = u32::from_be_bytes(sig[15..19].try_into().unwrap()) as usize;
+    assert_eq!(sig_len, 64);
+    let sig_bytes: [u8; 64] = sig[19..19 + 64].try_into().unwrap();
+    verifying
+        .verify_strict(challenge, &ed25519_dalek::Signature::from_bytes(&sig_bytes))
+        .expect("signature must verify");
+
+    // 3. The private key never appears in any output of the sign path.
+    assert!(!String::from_utf8_lossy(&sig).contains("BEGIN OPENSSH"));
+}

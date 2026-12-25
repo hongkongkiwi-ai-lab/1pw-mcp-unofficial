@@ -12,6 +12,7 @@ pub mod protocol;
 pub mod risk;
 pub mod server;
 pub mod service;
+pub mod sshagent;
 pub mod store;
 pub mod tray;
 pub mod ui;

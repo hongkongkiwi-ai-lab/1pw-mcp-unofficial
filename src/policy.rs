@@ -36,6 +36,8 @@ pub enum AccessMode {
     Write,
     /// Administrative actions (`op_lock`, lease revocation, audit viewing).
     Admin,
+    /// SSH agent signature requests (returns a signature, never key material).
+    SshSign,
 }
 
 impl AccessMode {
@@ -47,6 +49,7 @@ impl AccessMode {
             Self::RawReveal => "raw_reveal",
             Self::Write => "write",
             Self::Admin => "admin",
+            Self::SshSign => "ssh_sign",
         }
     }
 
@@ -58,8 +61,9 @@ impl AccessMode {
             "raw_reveal" | "reveal" => Ok(Self::RawReveal),
             "write" | "create" | "rotate" => Ok(Self::Write),
             "admin" => Ok(Self::Admin),
+            "ssh_sign" | "ssh" | "ssh-agent" => Ok(Self::SshSign),
             other => Err(OpError::Protocol(format!(
-                "invalid access mode '{other}' (expected: metadata, blind_inject, read_field, raw_reveal, write, admin)"
+                "invalid access mode '{other}' (expected: metadata, blind_inject, read_field, raw_reveal, write, admin, ssh_sign)"
             ))),
         }
     }
@@ -300,6 +304,15 @@ categories = ["ssh_key"]
 fields = ["private_key", "private key"]
 modes = ["read_field", "raw_reveal"]
 action = "always"
+
+# SSH agent signing (`password-manager-mcp ssh-agent` / op_ssh_sign): approve once per
+# key per 30m session; signatures are returned, private key bytes never leave the broker
+[[rules]]
+name = "ssh-agent-sign"
+categories = ["ssh_key"]
+modes = ["ssh_sign"]
+action = "session"
+lease_ttl_secs = 1800
 
 # Dev-Agents vault: raw field reads ask once per 2h session
 [[rules]]

@@ -42,6 +42,9 @@ type FailureLog = (VecDeque<Instant>, Option<Instant>);
 pub struct AuthRateLimiter {
     /// peer ip -> (failure timestamps within window, blocked_until)
     failures: std::sync::Mutex<HashMap<IpAddr, FailureLog>>,
+    /// Lifetime counters for /metrics.
+    pub total_failures: std::sync::atomic::AtomicU64,
+    pub total_blocks: std::sync::atomic::AtomicU64,
 }
 
 impl AuthRateLimiter {
@@ -52,10 +55,15 @@ impl AuthRateLimiter {
     fn is_blocked(&self, ip: &IpAddr) -> bool {
         let mut guard = self.failures.lock().unwrap();
         Self::prune(&mut guard, ip);
-        guard
+        let blocked = guard
             .get(ip)
             .and_then(|(_, blocked)| *blocked)
-            .is_some_and(|until| Instant::now() < until)
+            .is_some_and(|until| Instant::now() < until);
+        if blocked {
+            self.total_blocks
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        blocked
     }
 
     fn record_failure(&self, ip: &IpAddr) {
@@ -63,9 +71,13 @@ impl AuthRateLimiter {
         Self::prune(&mut guard, ip);
         let entry = guard.entry(*ip).or_default();
         entry.0.push_back(Instant::now());
+        self.total_failures
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if entry.0.len() >= Self::MAX_FAILURES {
             entry.1 = Some(Instant::now() + Self::BLOCK);
             entry.0.clear();
+            self.total_blocks
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -97,6 +109,8 @@ pub struct AppState {
     /// CIDR allowlist of peers allowed to set the trusted proxy header (fail-closed).
     pub trusted_proxy_cidrs: Vec<IpNet>,
     pub auth_limiter: Arc<AuthRateLimiter>,
+    /// Process start time (for uptime metrics).
+    pub started: std::time::Instant,
 }
 
 impl AppState {
@@ -110,6 +124,7 @@ impl AppState {
             trust_proxy_header: None,
             trusted_proxy_cidrs: Vec::new(),
             auth_limiter: Arc::new(AuthRateLimiter::default()),
+            started: std::time::Instant::now(),
         }
     }
 
@@ -453,6 +468,7 @@ pub fn build_router(state: AppState) -> Router {
             get(api_approval_callback_get).post(api_approval_callback_post),
         )
         .route("/api/v1/audit", get(api_audit_tail))
+        .route("/metrics", get(api_metrics))
         .route("/mcp", post(mcp_http))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
@@ -1404,6 +1420,42 @@ struct AuditQuery {
 
 fn default_audit_limit() -> usize {
     50
+}
+
+/// Prometheus text exposition (admin-only): broker state, leases, approvals, auth counters.
+async fn api_metrics(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, Response> {
+    let auth_id = check_auth(&state, &headers).await?;
+    authorize_admin_action(&state, &headers, &auth_id, "api_metrics").await?;
+    let st = state.broker.status().await;
+    let leases = state.broker.policy().list_leases().await.len();
+    let pending = state.broker.policy().list_pending().await.len();
+    let failures = state
+        .auth_limiter
+        .total_failures
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let blocks = state
+        .auth_limiter
+        .total_blocks
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let accounts = state.broker.list_accounts().await.len();
+    let body = format!(
+        "# HELP pm_broker_unlocked Whether the broker currently holds decrypted vault keys.\n# TYPE pm_broker_unlocked gauge\npm_broker_unlocked {}\n# HELP pm_broker_vaults Number of decrypted vaults in memory.\n# TYPE pm_broker_vaults gauge\npm_broker_vaults {}\n# HELP pm_broker_items Number of decrypted items in memory.\n# TYPE pm_broker_items gauge\npm_broker_items {}\n# HELP pm_configured_accounts Number of configured provider accounts.\n# TYPE pm_configured_accounts gauge\npm_configured_accounts {}\n# HELP pm_active_leases Number of active session leases.\n# TYPE pm_active_leases gauge\npm_active_leases {leases}\n# HELP pm_pending_approvals Number of pending approval requests.\n# TYPE pm_pending_approvals gauge\npm_pending_approvals {pending}\n# HELP pm_auth_failures_total Total failed HTTP authentications.\n# TYPE pm_auth_failures_total counter\npm_auth_failures_total {failures}\n# HELP pm_auth_blocks_total Total peer blocks issued by the rate limiter.\n# TYPE pm_auth_blocks_total counter\npm_auth_blocks_total {blocks}\n# HELP pm_uptime_seconds Broker process uptime.\n# TYPE pm_uptime_seconds gauge\npm_uptime_seconds {}\n",
+        u8::from(st.unlocked),
+        st.vault_count,
+        st.item_count,
+        accounts,
+        state.started.elapsed().as_secs(),
+    );
+    Ok((
+        [
+            ("content-type", "text/plain; version=0.0.4; charset=utf-8"),
+            ("cache-control", "no-store"),
+        ],
+        body,
+    ))
 }
 
 async fn api_audit_tail(

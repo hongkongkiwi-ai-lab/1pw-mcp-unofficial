@@ -175,6 +175,8 @@ pub fn assess_deterministic(ctx: &RiskContext<'_>) -> RiskAssessment {
         AccessMode::RawReveal => 55,
         AccessMode::Write => 60,
         AccessMode::Admin => 45,
+        // Signing returns a signature over the challenge, never key material.
+        AccessMode::SshSign => 25,
     };
     let mut reasons = vec![format!("mode={}", ctx.mode.as_str())];
 
