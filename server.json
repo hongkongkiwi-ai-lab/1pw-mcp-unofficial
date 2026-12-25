@@ -1,0 +1,39 @@
+{
+  "$schema": "https://cdn.jsdelivr.net/npm/@modelcontextprotocol/sdk@latest/schema/mcp-server.json",
+  "name": "password-manager-mcp",
+  "displayName": "Password Manager MCP",
+  "description": "Self-hosted multi-provider password manager MCP secret broker (1Password B5 + Bitwarden official cloud and self-hosted/Vaultwarden) with tiered policy, session leases, AI risk guardrails, blind secret injection, SSH agent signing, and tamper-evident audit logs.",
+  "version": "0.5.0",
+  "authors": [{ "name": "hongkongkiwi-ai-lab" }],
+  "homepage": "https://github.com/hongkongkiwi-ai-lab/password-manager-mcp",
+  "repository": "https://github.com/hongkongkiwi-ai-lab/password-manager-mcp",
+  "license": "MIT",
+  "keywords": ["password-manager", "1password", "bitwarden", "vaultwarden", "mcp", "secrets", "security"],
+  "installations": [
+    {
+      "kind": "npm-bin",
+      "package": "password-manager-mcp",
+      "bin": "password-manager-mcp",
+      "install_command": ["brew", "install", "hongkongkiwi-ai-lab/tap/password-manager-mcp"]
+    },
+    {
+      "kind": "download",
+      "download_url": "https://github.com/hongkongkiwi-ai-lab/password-manager-mcp/releases/latest",
+      "install_command": ["password-manager-mcp", "install-mcp", "--client", "claude-desktop", "--mint-token"]
+    }
+  ],
+  "transports": [
+    { "type": "stdio", "command": "password-manager-mcp", "args": ["mcp-stdio"] },
+    { "type": "streamable-http", "url": "http://127.0.0.1:8787/mcp" }
+  ],
+  "capabilities": {
+    "tools": { "listChanged": false },
+    "resources": { "listChanged": false },
+    "prompts": { "listChanged": false }
+  },
+  "environment_variables": [
+    { "name": "OP1_DAEMON", "description": "Daemon endpoint (unix:///path/to/sock or http://127.0.0.1:8787)" },
+    { "name": "OP1_API_TOKEN", "description": "Scoped API token for daemon mode" },
+    { "name": "OP1_SNAPSHOT", "description": "Local B5-encrypted snapshot path" }
+  ]
+}

@@ -1,0 +1,56 @@
+name: Docs
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Publish docs site (GitHub Pages)
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Checkout (SHA-256 compatible)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git clone --depth=1 --no-checkout "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" .
+          git fetch --depth=1 origin "${GITHUB_REF}" || git fetch --depth=1 origin "${GITHUB_SHA}"
+          git checkout FETCH_HEAD
+          git remote set-url origin "https://github.com/${GITHUB_REPOSITORY}.git"
+      - name: Render README + SECURITY with pandoc
+        run: |
+          sudo apt-get update >/dev/null 2>&1
+          sudo apt-get install -y pandoc >/dev/null 2>&1
+          mkdir -p _site
+          cat > _site/style.css <<'CSS'
+          body{max-width:900px;margin:auto;padding:24px;font-family:system-ui,-apple-system,sans-serif;line-height:1.6;color:#1f2328}
+          code{background:#f6f8fa;padding:1px 4px;border-radius:4px}
+          pre{background:#f6f8fa;padding:12px;border-radius:8px;overflow-x:auto}
+          table{border-collapse:collapse}th,td{border:1px solid #d0d7de;padding:6px 10px}
+          CSS
+          pandoc README.md -o _site/index.html --standalone --metadata title="password-manager-mcp" --css style.css
+          pandoc SECURITY.md -o _site/security.html --standalone --metadata title="Security - password-manager-mcp" --css style.css
+          pandoc server.json -o /dev/null >/dev/null 2>&1 || true
+          cp server.json _site/server.json
+      - name: Configure Pages
+        uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5
+      - name: Upload artifact
+        uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3
+        with:
+          path: _site
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4

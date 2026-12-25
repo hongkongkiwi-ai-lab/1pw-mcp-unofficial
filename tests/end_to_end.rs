@@ -1713,3 +1713,37 @@ async fn mcp_2025_06_18_transport_features() {
         .unwrap();
     assert_eq!(no_session.status(), 400);
 }
+
+/// Live Bitwarden sync test against a real/self-hosted Vaultwarden instance.
+/// Skipped unless these env vars are set:
+///   PM_TEST_BW_URL, PM_TEST_BW_EMAIL, PM_TEST_BW_PASSWORD
+/// Run explicitly:  cargo test --test end_to_end bitwarden_live -- --ignored
+#[tokio::test]
+#[ignore = "requires a live Vaultwarden/Bitwarden instance (set PM_TEST_BW_* env vars)"]
+async fn bitwarden_live_sync_roundtrip() {
+    let Ok(url) = std::env::var("PM_TEST_BW_URL") else {
+        return;
+    };
+    let Ok(email) = std::env::var("PM_TEST_BW_EMAIL") else {
+        return;
+    };
+    let Ok(password) = std::env::var("PM_TEST_BW_PASSWORD") else {
+        return;
+    };
+    use password_manager_mcp::protocol::bitwarden::BitwardenEndpoints;
+
+    let endpoints = BitwardenEndpoints::resolve(Some(&url), None, None);
+    let broker = VaultBroker::new(vec![], None);
+    let (summary, snapshot) = broker
+        .unlock_bitwarden_live(&email, Some(&url), &email, &password, None, None)
+        .await
+        .expect("live Vaultwarden sync failed");
+    let _ = endpoints;
+    println!(
+        "synced account '{}' ({}): {} folders, {} ciphers",
+        summary.name,
+        summary.provider,
+        snapshot.folders.len(),
+        snapshot.ciphers.len()
+    );
+}
