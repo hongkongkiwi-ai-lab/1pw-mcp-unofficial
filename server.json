@@ -3,7 +3,7 @@
   "name": "password-manager-mcp",
   "displayName": "Password Manager MCP",
   "description": "Self-hosted multi-provider password manager MCP secret broker (1Password B5 + Bitwarden official cloud and self-hosted/Vaultwarden) with tiered policy, session leases, AI risk guardrails, blind secret injection, SSH agent signing, and tamper-evident audit logs.",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "authors": [{ "name": "hongkongkiwi-ai-lab" }],
   "homepage": "https://github.com/hongkongkiwi-ai-lab/password-manager-mcp",
   "repository": "https://github.com/hongkongkiwi-ai-lab/password-manager-mcp",

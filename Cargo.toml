@@ -1,6 +1,6 @@
 [package]
 name = "password-manager-mcp"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 description = "Unofficial self-hosted generic password manager client and MCP secret broker supporting 1Password (B5 / 2SKD / SRP-4096) and Bitwarden (official cloud & self-hosted / Vaultwarden) with multi-account support"
 license = "MIT"

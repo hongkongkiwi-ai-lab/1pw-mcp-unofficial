@@ -2425,6 +2425,21 @@ async fn main() -> Result<()> {
                 bail!("unsupported import format '{format}' (expected bitwarden-json)");
             }
             let broker = build_unlocked_broker(&unlock).await?;
+            // Import performs writes: require the caller's policy to allow a bulk write once.
+            broker
+                .policy()
+                .authorize(AuthzRequest {
+                    caller: unlock.caller.clone(),
+                    action: "cli_import".into(),
+                    vault: Some(vault.clone()),
+                    item: None,
+                    field: None,
+                    category: None,
+                    tags: vec![],
+                    mode: AccessMode::Write,
+                    capability_token: unlock.lease.clone(),
+                })
+                .await?;
             let content = std::fs::read_to_string(&file)
                 .with_context(|| format!("failed to read {}", file.display()))?;
             let parsed: serde_json::Value =

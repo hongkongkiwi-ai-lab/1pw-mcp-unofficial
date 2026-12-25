@@ -183,6 +183,25 @@ password-manager-mcp generate --length 32        # cryptographically random pass
 password-manager-mcp generate --pin --length 6   # numeric PIN
 ```
 
+### Vault health & fleet operations
+
+```bash
+# Weak / reused / stale secret scan (results never contain secret values)
+password-manager-mcp health
+
+# Agent lifecycle: register, rotate, revoke scoped tokens in policy.toml
+password-manager-mcp agents register --name claude-desktop --vault "Dev-Agents" --mode metadata,blind_inject
+password-manager-mcp agents list --policy policy.toml
+password-manager-mcp agents rotate --name claude-desktop --policy policy.toml
+
+# Encrypted file storage (2 MiB cap, atomic 0600 retrieval)
+password-manager-mcp document put --file kubeconfig.yaml --vault Dev-Agents
+password-manager-mcp document get --item kubeconfig.yaml --out /tmp/kubeconfig
+
+# Migrate from Bitwarden (unencrypted JSON export)
+password-manager-mcp import --file bitwarden-export.json --vault Dev-Agents --dry-run
+```
+
 ### 5. SSH Agent (sign with vault keys — never expose private key bytes)
 
 ```bash
@@ -303,6 +322,7 @@ Additional hardening shipped in this release:
 | `op_list_leases` | Yes | List active scoped session leases |
 | `op_revoke_leases` | No | Revoke a specific lease/capability token JTI or all active leases |
 | `op_audit_tail` | Yes | Read recent tamper-evident SHA-256 audit log entries (zero secrets) |
+| `pm_health_report` | Yes | Vault health scan (weak/reused/stale secrets); titles and issue labels only, never values |
 | `op_lock` | No | Kill Switch: immediately lock broker, zeroize all keys, and revoke all leases |
 
 ---
@@ -359,6 +379,10 @@ All endpoints except `/health`, `/ui`, and signed `/api/v1/approvals/{id}/callba
 | `audit verify` / `audit tail` | Verify or inspect the hash-chained audit log |
 | `ssh-agent` | In-process SSH agent over `SSH_AUTH_SOCK` (signs with vault keys; `ssh_sign` policy mode) |
 | `serve` / `mcp-stdio` / `tray` / `service install` | Daemon, MCP stdio, menu bar, launchd/systemd |
+| `agents list/register/rotate/revoke` | Agent token lifecycle in policy.toml (comments preserved, atomic 0600) |
+| `health` | Weak / reused / stale secret report (zero secret values) |
+| `document put/get` | Encrypted file attachments (field-backed, 2 MiB cap) |
+| `import` | Bitwarden unencrypted JSON export migration |
 | `install-mcp --mint-token` | Per-client scoped MCP config + token |
 | `completions --shell <shell>` | Shell completions (bash, zsh, fish, powershell) |
 | `doctor` | Diagnose keychain, Touch ID, snapshots, policy |
