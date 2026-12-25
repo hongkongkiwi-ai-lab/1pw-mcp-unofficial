@@ -24,7 +24,7 @@ use password_manager_mcp::service::{
 };
 use password_manager_mcp::store::EncryptedSnapshot;
 use password_manager_mcp::tray::run_tray;
-use rand::RngCore;
+use rand::Rng;
 use serde_json::json;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -1551,11 +1551,11 @@ async fn main() -> Result<()> {
             pin,
         } => {
             let value = if pin {
-                use rand::Rng;
+                use rand::RngExt;
                 let n = length.clamp(4, 12);
-                let mut rng = rand::thread_rng();
+                let mut rng = rand::rng();
                 (0..n)
-                    .map(|_| rng.gen_range(0..10).to_string())
+                    .map(|_| rng.random_range(0..10).to_string())
                     .collect::<String>()
             } else {
                 password_manager_mcp::broker::generate_password(
@@ -1810,7 +1810,7 @@ async fn main() -> Result<()> {
                     Some(t) => t,
                     None => {
                         let mut bytes = [0u8; 32];
-                        rand::thread_rng().fill_bytes(&mut bytes);
+                        rand::rng().fill_bytes(&mut bytes);
                         format!("op1_tok_{}", hex::encode(bytes))
                     }
                 };
@@ -2084,7 +2084,7 @@ async fn main() -> Result<()> {
                 env_map.insert("OP1_CALLER".into(), json!(client));
                 if mint_token {
                     let mut bytes = [0u8; 32];
-                    rand::thread_rng().fill_bytes(&mut bytes);
+                    rand::rng().fill_bytes(&mut bytes);
                     let raw_token = format!("pm_{}", hex::encode(bytes));
                     let mut modes = Vec::new();
                     for m in &token_modes {

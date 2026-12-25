@@ -7,7 +7,7 @@ use crate::crypto::keyset::{EncryptedKeyVariant, KeysetResponse};
 use crate::crypto::secret_key::SecretKey;
 use crate::error::Result;
 use crate::protocol::b5::{EncryptedItem, VaultAccess, VaultAttrs, VaultInfo};
-use rand::RngCore;
+use rand::Rng;
 use rsa::RsaPrivateKey;
 use rsa::traits::{PrivateKeyParts, PublicKeyParts};
 use serde::{Deserialize, Serialize};
@@ -80,10 +80,10 @@ impl EncryptedSnapshot {
         iterations: u32,
     ) -> Result<Self> {
         let auk = AccountUnlockKey::new(email, password, secret_key.clone());
-        let mut rng = rand::thread_rng();
+        let mut rng = rand::rng();
 
         let master_ks_uuid = uuid::Uuid::new_v4().to_string();
-        let pri = RsaPrivateKey::new(&mut rng, 2048)
+        let pri = RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048)
             .map_err(|e| crate::error::OpError::Crypto(format!("RSA keygen failed: {e}")))?;
         let pub_key = pri.to_public_key();
 

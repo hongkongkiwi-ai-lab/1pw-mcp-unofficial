@@ -1,5 +1,5 @@
 use crate::error::{OpError, Result};
-use num_bigint::{BigUint, RandBigInt};
+use num_bigint::BigUint;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroize;
@@ -124,9 +124,9 @@ impl SrpClient {
         let group = SrpGroup::rfc5054_4096();
         let k = group.compute_k(std_padding);
         let x = BigUint::from_bytes_be(x_bytes);
-        let mut rng = rand::thread_rng();
+        let mut rng = rand::rng();
         let a = loop {
-            let candidate = rng.gen_biguint((group.exp_bytes * 8) as u64);
+            let candidate = random_priv(&mut rng, group.exp_bytes);
             if candidate != BigUint::ZERO {
                 break candidate;
             }
@@ -236,13 +236,20 @@ impl Drop for SrpServer {
     }
 }
 
+/// Uniform SRP private value in `[0, 2^(8*exp_bytes))` drawn from uniform random bytes.
+fn random_priv<R: rand::Rng>(rng: &mut R, exp_bytes: usize) -> BigUint {
+    let mut buf = vec![0u8; exp_bytes];
+    rng.fill_bytes(&mut buf);
+    BigUint::from_bytes_le(&buf)
+}
+
 impl SrpServer {
     pub fn new(v: BigUint, std_padding: bool) -> Self {
         let group = SrpGroup::rfc5054_4096();
         let k = group.compute_k(std_padding);
-        let mut rng = rand::thread_rng();
+        let mut rng = rand::rng();
         let b_priv = loop {
-            let candidate = rng.gen_biguint((group.exp_bytes * 8) as u64);
+            let candidate = random_priv(&mut rng, group.exp_bytes);
             if candidate != BigUint::ZERO {
                 break candidate;
             }

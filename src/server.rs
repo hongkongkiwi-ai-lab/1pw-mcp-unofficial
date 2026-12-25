@@ -18,7 +18,7 @@ use axum::{
     routing::{get, post},
 };
 use ipnet::IpNet;
-use rand::RngCore;
+use rand::Rng;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
@@ -570,7 +570,7 @@ async fn api_accounts(
 
 async fn ui_page() -> Response {
     let mut nonce_bytes = [0u8; 16];
-    rand::thread_rng().fill_bytes(&mut nonce_bytes);
+    rand::rng().fill_bytes(&mut nonce_bytes);
     let nonce = b64url_encode(&nonce_bytes);
     let csp = format!(
         "default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-{nonce}'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'"

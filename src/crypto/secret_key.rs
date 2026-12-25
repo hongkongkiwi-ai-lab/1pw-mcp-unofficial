@@ -1,5 +1,5 @@
 use crate::error::{OpError, Result};
-use rand::Rng;
+use rand::RngExt;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 pub const SECRET_KEY_VERSION: &str = "A3";
@@ -64,10 +64,10 @@ impl SecretKey {
 
     /// Generate a new random A3 Secret Key without modulo bias.
     pub fn generate() -> Self {
-        let mut rng = rand::thread_rng();
+        let mut rng = rand::rng();
         let mut pick = |len: usize| -> String {
             (0..len)
-                .map(|_| ALPHABET[rng.gen_range(0..ALPHABET.len())] as char)
+                .map(|_| ALPHABET[rng.random_range(0..ALPHABET.len())] as char)
                 .collect()
         };
 

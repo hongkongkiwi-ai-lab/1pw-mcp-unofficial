@@ -9,7 +9,7 @@ use crate::protocol::b5::{
 use crate::protocol::bitwarden::{BitwardenClient, BitwardenSnapshot};
 use crate::store::EncryptedSnapshot;
 use chrono::Utc;
-use rand::Rng;
+use rand::RngExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -1001,18 +1001,18 @@ pub fn generate_password(
     }
     let bytes = alphabet.as_bytes();
     let len = length.clamp(8, 256);
-    let mut rng = rand::thread_rng();
+    let mut rng = rand::rng();
     (0..len)
-        .map(|_| bytes[rng.gen_range(0..bytes.len())] as char)
+        .map(|_| bytes[rng.random_range(0..bytes.len())] as char)
         .collect()
 }
 
 /// Generate a cryptographically strong numeric PIN.
 pub fn generate_pin(digits: usize) -> String {
     let len = digits.clamp(4, 16);
-    let mut rng = rand::thread_rng();
+    let mut rng = rand::rng();
     (0..len)
-        .map(|_| (b'0' + rng.gen_range(0..10)) as char)
+        .map(|_| (b'0' + rng.random_range(0..10)) as char)
         .collect()
 }
 

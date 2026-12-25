@@ -207,7 +207,7 @@ mod tests {
         let auk = AccountUnlockKey::new("test@example.com", "correct-horse-battery", sk);
 
         // Generate RSA keypair (2048-bit to fit B5 SymmetricJwk JSON in RSA-OAEP)
-        let mut rng = rand::thread_rng();
+        let mut rng = rsa::rand_core::OsRng;
         let pri = RsaPrivateKey::new(&mut rng, 2048).unwrap();
         let pub_key = pri.to_public_key();
 

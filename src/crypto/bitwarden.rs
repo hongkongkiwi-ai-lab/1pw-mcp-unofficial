@@ -6,7 +6,7 @@ use cbc::cipher::{BlockDecryptMut, BlockEncryptMut, KeyIvInit, block_padding::Pk
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use pbkdf2::pbkdf2;
-use rand::RngCore;
+use rand::Rng;
 use rsa::pkcs8::DecodePrivateKey;
 use rsa::{Oaep, RsaPrivateKey, RsaPublicKey};
 use sha1::Sha1;
@@ -59,8 +59,8 @@ impl BitwardenSymKey {
     pub fn random() -> Self {
         let mut enc_key = [0u8; 32];
         let mut mac_key = [0u8; 32];
-        rand::thread_rng().fill_bytes(&mut enc_key);
-        rand::thread_rng().fill_bytes(&mut mac_key);
+        rand::rng().fill_bytes(&mut enc_key);
+        rand::rng().fill_bytes(&mut mac_key);
         Self { enc_key, mac_key }
     }
 }
@@ -160,7 +160,7 @@ pub fn stretch_key(master_key: &BitwardenMasterKey) -> Result<BitwardenSymKey> {
 /// Encrypt plaintext as a Bitwarden Type 2 CipherString (`2.<iv>|<ct>|<mac>`).
 pub fn encrypt_cipher_string(key: &BitwardenSymKey, plaintext: &[u8]) -> Result<String> {
     let mut iv = [0u8; 16];
-    rand::thread_rng().fill_bytes(&mut iv);
+    rand::rng().fill_bytes(&mut iv);
     let ct = Aes256CbcEnc::new(&key.enc_key.into(), &iv.into())
         .encrypt_padded_vec_mut::<Pkcs7>(plaintext);
     let mut mac = HmacSha256::new_from_slice(&key.mac_key).expect("HMAC accepts any key size");
@@ -248,7 +248,7 @@ pub fn decrypt_cipher_string(
 
 /// Encrypt a symmetric key (or arbitrary bytes) using RSA-2048-OAEP-SHA1 (`4.<ct>`).
 pub fn encrypt_rsa_cipher_string(pub_key: &RsaPublicKey, plaintext: &[u8]) -> Result<String> {
-    let mut rng = rand::thread_rng();
+    let mut rng = rsa::rand_core::OsRng;
     let ct = pub_key
         .encrypt(&mut rng, Oaep::new::<Sha1>(), plaintext)
         .map_err(|e| OpError::Crypto(format!("Bitwarden RSA-OAEP encrypt failed: {e}")))?;
@@ -337,7 +337,7 @@ mod tests {
         };
         let mk = derive_master_key("alice@example.com", "battery-staple", &params).unwrap();
         let stretched = stretch_key(&mk).unwrap();
-        let mut rng = rand::thread_rng();
+        let mut rng = rsa::rand_core::OsRng;
         let pri = RsaPrivateKey::new(&mut rng, 2048).unwrap();
         let pub_key = pri.to_public_key();
         let der = pri.to_pkcs8_der().unwrap();

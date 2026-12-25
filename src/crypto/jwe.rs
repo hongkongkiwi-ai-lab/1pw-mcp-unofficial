@@ -4,7 +4,7 @@ use aes_gcm::{
     aead::{Aead, KeyInit},
 };
 use base64::{Engine as _, engine::general_purpose};
-use rand::RngCore;
+use rand::Rng;
 use rsa::{BigUint as RsaBigUint, Oaep, RsaPrivateKey, RsaPublicKey};
 use serde::{Deserialize, Serialize};
 use sha1::Sha1;
@@ -148,7 +148,7 @@ pub fn encrypt_aes256_gcm(
     let cipher = Aes256Gcm::new_from_slice(key)
         .map_err(|e| OpError::Crypto(format!("AES-256-GCM init failed: {e}")))?;
     let mut iv = [0u8; 12];
-    rand::thread_rng().fill_bytes(&mut iv);
+    rand::rng().fill_bytes(&mut iv);
     let ciphertext = cipher
         .encrypt(Nonce::from_slice(&iv), plaintext)
         .map_err(|e| OpError::Crypto(format!("AES-256-GCM encrypt failed: {e}")))?;
@@ -184,7 +184,7 @@ pub fn encrypt_rsa_oaep(
     cty: &str,
     plaintext: &[u8],
 ) -> Result<AsymEncryptedData> {
-    let mut rng = rand::thread_rng();
+    let mut rng = rsa::rand_core::OsRng;
     let ciphertext = match enc {
         "RSA-OAEP-256" => pub_key.encrypt(&mut rng, Oaep::new::<Sha256>(), plaintext),
         _ => pub_key.encrypt(&mut rng, Oaep::new::<Sha1>(), plaintext),
