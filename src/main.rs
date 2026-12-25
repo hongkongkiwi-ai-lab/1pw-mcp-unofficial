@@ -322,6 +322,7 @@ enum Commands {
         reveal: bool,
     },
     /// Run an in-process SSH agent (SSH_AUTH_SOCK) that signs with vault SSH keys without exposing private key bytes
+    #[cfg(unix)]
     SshAgent {
         #[command(flatten)]
         unlock: UnlockArgs,
@@ -1661,6 +1662,7 @@ async fn main() -> Result<()> {
         } => {
             run_tray(&endpoint, token.as_deref(), poll_secs)?;
         }
+        #[cfg(unix)]
         Commands::SshAgent { unlock, socket } => {
             if unlock.daemon_client()?.is_some() {
                 bail!(
