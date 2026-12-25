@@ -495,6 +495,11 @@ enum Commands {
         #[command(subcommand)]
         action: PolicySubcommand,
     },
+    /// Register, list, rotate, or revoke scoped agent tokens in policy.toml
+    Agents {
+        #[command(subcommand)]
+        action: AgentsSubcommand,
+    },
     /// Mint signed OP1_LEASE capability tokens for unattended non-interactive agent runs
     Lease {
         #[command(subcommand)]
@@ -700,6 +705,49 @@ enum PolicySubcommand {
         /// Tags to simulate (comma-separated)
         #[arg(long, value_delimiter = ',')]
         tags: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum AgentsSubcommand {
+    /// List registered agent tokens from policy.toml
+    List {
+        /// Path to policy.toml
+        #[arg(long = "policy", env = "OP1_POLICY", default_value = "policy.toml")]
+        path: PathBuf,
+    },
+    /// Register an agent: mint a scoped token, append [[api_tokens]] to policy.toml (token shown once)
+    Register {
+        /// Agent name (used as [[api_tokens]].name and .caller)
+        #[arg(long)]
+        name: String,
+        /// Path to policy.toml
+        #[arg(long = "policy", env = "OP1_POLICY", default_value = "policy.toml")]
+        path: PathBuf,
+        /// Vault names or globs this agent may access (empty = inherit daemon allowlist)
+        #[arg(long, value_delimiter = ',')]
+        vault: Vec<String>,
+        /// Access modes for this agent (default: metadata,blind_inject)
+        #[arg(long, value_delimiter = ',', default_value = "metadata,blind_inject")]
+        mode: Vec<String>,
+    },
+    /// Revoke an agent: remove its [[api_tokens]] block from policy.toml (restart the daemon to apply)
+    Revoke {
+        /// Agent name to revoke
+        #[arg(long)]
+        name: String,
+        /// Path to policy.toml
+        #[arg(long = "policy", env = "OP1_POLICY", default_value = "policy.toml")]
+        path: PathBuf,
+    },
+    /// Rotate an agent: same scope, brand-new token (old token stops working after daemon restart)
+    Rotate {
+        /// Agent name to rotate
+        #[arg(long)]
+        name: String,
+        /// Path to policy.toml
+        #[arg(long = "policy", env = "OP1_POLICY", default_value = "policy.toml")]
+        path: PathBuf,
     },
 }
 
@@ -922,6 +970,211 @@ fn load_policy_config(path: Option<&PathBuf>) -> Result<PolicyConfig> {
         }
         None => Ok(PolicyConfig::default()),
     }
+}
+
+/// Load a policy.toml as an editable TOML document (comments preserved).
+fn load_policy_doc(path: &PathBuf) -> Result<toml_edit::DocumentMut> {
+    let content = std::fs::read_to_string(path)
+        .with_context(|| format!("failed to read policy {}", path.display()))?;
+    content
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|e| anyhow::anyhow!("invalid policy {}: {e}", path.display()))
+}
+
+fn agents_doc_to_json(doc: &toml_edit::DocumentMut) -> serde_json::Value {
+    let mut out = Vec::new();
+    if let Some(items) = doc.get("api_tokens").and_then(|i| i.as_array_of_tables()) {
+        for t in items.iter() {
+            let get = |k: &str| {
+                t.get(k)
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+                    .or_else(|| {
+                        t.get(k).and_then(|v| v.as_array()).map(|a| {
+                            a.iter()
+                                .filter_map(|i| i.as_str().map(str::to_string))
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        })
+                    })
+            };
+            out.push(serde_json::json!({
+                "name": get("name").unwrap_or_default(),
+                "caller": get("caller").unwrap_or_default(),
+                "allowed_vaults": get("allowed_vaults").unwrap_or_else(|| "*".into()),
+                "allowed_modes": get("allowed_modes").unwrap_or_default(),
+                "sha256_prefix": get("sha256").map(|s| s.chars().take(12).collect::<String>()).unwrap_or_default(),
+            }));
+        }
+    }
+    serde_json::Value::Array(out)
+}
+
+fn save_policy_doc(path: &std::path::Path, doc: &toml_edit::DocumentMut) -> Result<()> {
+    write_atomic_0600(path, doc.to_string().as_bytes())
+}
+
+fn run_agents(action: AgentsSubcommand) -> Result<()> {
+    match action {
+        AgentsSubcommand::List { path } => {
+            let doc = load_policy_doc(&path)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&agents_doc_to_json(&doc))?
+            );
+        }
+        AgentsSubcommand::Register {
+            name,
+            path,
+            vault,
+            mode,
+        } => {
+            let raw_token = agents_register(&name, &path, vault, &mode)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "registered": true,
+                    "agent": name,
+                    "token": raw_token,
+                    "note": "Store this token now; it is shown only once. Restart `password-manager-mcp serve` to apply. The policy file records only the SHA-256 digest.",
+                }))?
+            );
+        }
+        AgentsSubcommand::Revoke { name, path } => {
+            agents_revoke(&name, &path)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "revoked": true,
+                    "agent": name,
+                    "note": "Restart `password-manager-mcp serve` so the running daemon stops accepting this token.",
+                }))?
+            );
+        }
+        AgentsSubcommand::Rotate { name, path } => {
+            // Capture the existing scope, revoke, then re-register with a fresh token.
+            let doc = load_policy_doc(&path)?;
+            let existing = doc
+                .get("api_tokens")
+                .and_then(|i| i.as_array_of_tables())
+                .and_then(|a| {
+                    a.iter()
+                        .find(|t| t.get("name").and_then(|v| v.as_str()) == Some(name.as_str()))
+                })
+                .context(format!("agent '{name}' not found"))?;
+            let vaults: Vec<String> = existing
+                .get("allowed_vaults")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|i| i.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let modes: Vec<String> = existing
+                .get("allowed_modes")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|i| i.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_else(|| vec!["metadata".into(), "blind_inject".into()]);
+            agents_revoke(&name, &path)?;
+            let raw_token = agents_register(&name, &path, vaults, &modes)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "rotated": true,
+                    "agent": name,
+                    "token": raw_token,
+                    "note": "Store this token now; it is shown only once. Restart `password-manager-mcp serve` to apply.",
+                }))?
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Append a `[[api_tokens]]` block for an agent; returns the one-time plaintext token.
+fn agents_register(
+    name: &str,
+    path: &std::path::Path,
+    vault: Vec<String>,
+    mode: &[String],
+) -> Result<String> {
+    let mut doc = load_policy_doc(&path.to_path_buf())?;
+    let modes: Vec<AccessMode> = mode
+        .iter()
+        .map(|m| AccessMode::parse_mode(m))
+        .collect::<std::result::Result<_, _>>()?;
+    if doc
+        .get("api_tokens")
+        .and_then(|i| i.as_array_of_tables())
+        .map(|a| {
+            a.iter()
+                .any(|t| t.get("name").and_then(|v| v.as_str()) == Some(name))
+        })
+        .unwrap_or(false)
+    {
+        bail!("agent '{name}' already registered; use 'agents rotate {name}' instead");
+    }
+    let mut bytes = [0u8; 32];
+    rand::rng().fill_bytes(&mut bytes);
+    let raw_token = format!("pm_{}", hex::encode(bytes));
+    let mut table = toml_edit::Table::new();
+    table.insert("name", toml_edit::value(name.to_string()));
+    table.insert("sha256", toml_edit::value(sha256_hex(&raw_token)));
+    table.insert("caller", toml_edit::value(name.to_string()));
+    let vaults = if vault.is_empty() {
+        vec!["*".to_string()]
+    } else {
+        vault
+    };
+    let mut arr = toml_edit::Array::new();
+    for v in &vaults {
+        arr.push(v.as_str());
+    }
+    table.insert("allowed_vaults", toml_edit::value(arr));
+    let mut modes_arr = toml_edit::Array::new();
+    for m in &modes {
+        modes_arr.push(m.as_str());
+    }
+    table.insert("allowed_modes", toml_edit::value(modes_arr));
+    doc["api_tokens"]
+        .or_insert(toml_edit::Item::ArrayOfTables(
+            toml_edit::ArrayOfTables::new(),
+        ))
+        .as_array_of_tables_mut()
+        .context("api_tokens must be an array of tables")?
+        .push(table);
+    save_policy_doc(path, &doc)?;
+    Ok(raw_token)
+}
+
+/// Remove an agent's `[[api_tokens]]` block from policy.toml.
+fn agents_revoke(name: &str, path: &std::path::Path) -> Result<()> {
+    let mut doc = load_policy_doc(&path.to_path_buf())?;
+    let mut removed = false;
+    if let Some(a) = doc
+        .get_mut("api_tokens")
+        .and_then(|i| i.as_array_of_tables_mut())
+    {
+        let before = a.len();
+        a.retain(|t: &toml_edit::Table| {
+            let keep = t.get("name").and_then(|v| v.as_str()) != Some(name);
+            if !keep {
+                removed = true;
+            }
+            keep
+        });
+        removed = before != a.len() || removed;
+    }
+    if !removed {
+        bail!("agent '{name}' not found in {}", path.display());
+    }
+    save_policy_doc(path, &doc)?;
+    Ok(())
 }
 
 async fn run_inject(
@@ -1985,6 +2238,9 @@ async fn main() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&outcome)?);
             }
         },
+        Commands::Agents { action } => {
+            run_agents(action)?;
+        }
         Commands::Lease { action } => match action {
             LeaseSubcommand::Mint {
                 vault,
