@@ -1144,12 +1144,15 @@ async fn run_document(unlock: &UnlockArgs, action: DocumentSubcommand) -> Result
                 );
             }
             let broker = build_unlocked_broker(unlock).await?;
+            // Canonicalize the destination (name or UUID) so vault-scoped rules match
+            // identically for both spellings.
+            let canonical_vault = broker.resolve_vault_name(&vault).await?;
             broker
                 .policy()
                 .authorize(AuthzRequest {
                     caller: unlock.caller.clone(),
                     action: "cli_document_put".into(),
-                    vault: Some(vault.clone()),
+                    vault: Some(canonical_vault.clone()),
                     item: Some(item_title.clone()),
                     field: Some(file_name.clone()),
                     category: Some("006".into()),
@@ -1161,7 +1164,7 @@ async fn run_document(unlock: &UnlockArgs, action: DocumentSubcommand) -> Result
             let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
             let created = broker
                 .create_item(
-                    &vault,
+                    &canonical_vault,
                     &item_title,
                     "006",
                     vec![NewFieldSpec {
@@ -1196,26 +1199,9 @@ async fn run_document(unlock: &UnlockArgs, action: DocumentSubcommand) -> Result
             let broker = build_unlocked_broker(unlock).await?;
             // Resolve the item FIRST so authorization sees the concrete vault, category,
             // and tags — deny rules scoped to a vault/item/tag cannot be dodged by omitting
-            // --vault or by using a UUID. The read gate then happens before any output.
+            // --vault or by using a UUID. Then select the document field (names only, no
+            // disclosure) so authorization sees the concrete field being read.
             let it = broker.get_item_scoped(&item, vault.as_deref(), &[]).await?;
-            let resolved_vault = broker
-                .vault_name_for_uuid(&it.vault_uuid)
-                .await
-                .or_else(|| vault.clone());
-            broker
-                .policy()
-                .authorize(AuthzRequest {
-                    caller: unlock.caller.clone(),
-                    action: "cli_document_get".into(),
-                    vault: resolved_vault,
-                    item: Some(it.title.clone()),
-                    field: name.clone().or(Some("pm_document".into())),
-                    category: Some(it.category_uuid.clone()),
-                    tags: item_tags(&it),
-                    mode: AccessMode::ReadField,
-                    capability_token: unlock.lease.clone(),
-                })
-                .await?;
             let fields = it
                 .details
                 .get("fields")
@@ -1254,7 +1240,26 @@ async fn run_document(unlock: &UnlockArgs, action: DocumentSubcommand) -> Result
             let doc_name = field
                 .get("label")
                 .and_then(|v| v.as_str())
-                .unwrap_or("document");
+                .unwrap_or("document")
+                .to_string();
+            let resolved_vault = broker
+                .vault_name_for_uuid(&it.vault_uuid)
+                .await
+                .or_else(|| vault.clone());
+            broker
+                .policy()
+                .authorize(AuthzRequest {
+                    caller: unlock.caller.clone(),
+                    action: "cli_document_get".into(),
+                    vault: resolved_vault,
+                    item: Some(it.title.clone()),
+                    field: Some(doc_name.clone()),
+                    category: Some(it.category_uuid.clone()),
+                    tags: item_tags(&it),
+                    mode: AccessMode::ReadField,
+                    capability_token: unlock.lease.clone(),
+                })
+                .await?;
             let encoded = field
                 .get("value")
                 .and_then(|v| v.as_str())
@@ -2461,6 +2466,7 @@ async fn main() -> Result<()> {
                 );
             }
             let broker = build_unlocked_broker(&unlock).await?;
+            let canonical_vault = broker.resolve_vault_name(&vault).await?;
             let content = std::fs::read_to_string(&file)
                 .with_context(|| format!("failed to read {}", file.display()))?;
             let parsed: serde_json::Value =
@@ -2491,6 +2497,7 @@ async fn main() -> Result<()> {
             let mut created = 0usize;
             let mut skipped = 0usize;
             let mut skip_reasons: Vec<serde_json::Value> = Vec::new();
+            let mut failed: Vec<serde_json::Value> = Vec::new();
             for item in items {
                 let name = item
                     .get("name")
@@ -2592,12 +2599,13 @@ async fn main() -> Result<()> {
                     "002" => {
                         // Card: number/expiry/cvv as concealed fields, holder/brand as text.
                         if let Some(card) = item.get("card") {
+                            // Bitwarden JSON exports use camelCase property names.
                             for (key, id, label, concealed) in [
-                                ("cardholdername", "cardholder", "cardholder", false),
+                                ("cardholderName", "cardholder", "cardholder", false),
                                 ("brand", "brand", "brand", false),
                                 ("number", "card_number", "card number", true),
-                                ("exp_month", "exp_month", "expiry month", false),
-                                ("exp_year", "exp_year", "expiry year", false),
+                                ("expMonth", "exp_month", "expiry month", false),
+                                ("expYear", "exp_year", "expiry year", false),
                                 ("code", "cvv", "cvv", true),
                             ] {
                                 if let Some(v) = card
@@ -2620,18 +2628,24 @@ async fn main() -> Result<()> {
                         if let Some(identity) = item.get("identity") {
                             let mut lines: Vec<String> = Vec::new();
                             for key in [
+                                "firstName",
+                                "middleName",
+                                "lastName",
                                 "fullName",
+                                "company",
                                 "address1",
                                 "address2",
+                                "address3",
                                 "city",
                                 "state",
                                 "postalCode",
                                 "country",
                                 "phone",
                                 "email",
-                                "ssn",
+                                "username",
                                 "passportNumber",
                                 "licenseNumber",
+                                "ssn",
                             ] {
                                 if let Some(v) = identity
                                     .get(key)
@@ -2676,7 +2690,10 @@ async fn main() -> Result<()> {
                         let Some(fvalue) = f.get("value").and_then(|v| v.as_str()) else {
                             continue;
                         };
-                        let hidden = f.get("hidden").and_then(|v| v.as_bool()).unwrap_or(false);
+                        // Bitwarden field types: 0 = text, 1 = hidden (concealed), 2 = boolean.
+                        let field_type = f.get("type").and_then(|v| v.as_i64()).unwrap_or(0);
+                        let hidden = f.get("hidden").and_then(|v| v.as_bool()).unwrap_or(false)
+                            || field_type == 1;
                         fields.push(NewFieldSpec {
                             id: format!("custom_{}", fname.replace(" ", "_")),
                             label: fname.to_string(),
@@ -2702,26 +2719,44 @@ async fn main() -> Result<()> {
                 }
                 // Per-item authorization so category/tag-scoped deny rules apply to each
                 // imported record, not just to the bulk operation.
-                broker
-                    .policy()
-                    .authorize(AuthzRequest {
-                        caller: unlock.caller.clone(),
-                        action: "cli_import_item".into(),
-                        vault: Some(vault.clone()),
-                        item: Some(name.clone()),
-                        field: None,
-                        category: Some(category.to_string()),
-                        tags: tags.clone(),
-                        mode: AccessMode::Write,
-                        capability_token: unlock.lease.clone(),
-                    })
-                    .await
-                    .with_context(|| format!("policy denied import of item '{name}'"))?;
-                broker
-                    .create_item(&vault, &name, category, fields, notes, tags.clone())
-                    .await
-                    .with_context(|| format!("failed to import item '{name}'"))?;
-                created += 1;
+                // A denied or failed record does NOT abort the whole import: it is
+                // reported in `failed` so the committed subset is explicit.
+                let item_result = async {
+                    broker
+                        .policy()
+                        .authorize(AuthzRequest {
+                            caller: unlock.caller.clone(),
+                            action: "cli_import_item".into(),
+                            vault: Some(canonical_vault.clone()),
+                            item: Some(name.clone()),
+                            field: None,
+                            category: Some(category.to_string()),
+                            tags: tags.clone(),
+                            mode: AccessMode::Write,
+                            capability_token: unlock.lease.clone(),
+                        })
+                        .await?;
+                    broker
+                        .create_item(
+                            &canonical_vault,
+                            &name,
+                            category,
+                            fields,
+                            notes,
+                            tags.clone(),
+                        )
+                        .await
+                }
+                .await;
+                match item_result {
+                    Ok(_) => created += 1,
+                    Err(e) => {
+                        failed.push(json!({
+                            "title": name,
+                            "reason": e.to_string(),
+                        }));
+                    }
+                }
             }
             if !dry_run {
                 broker.lock_by(&unlock.caller).await;
@@ -2732,8 +2767,10 @@ async fn main() -> Result<()> {
                     "imported": created,
                     "skipped": skipped,
                     "skipped_items": skip_reasons,
+                    "failed": failed,
                     "vault": vault,
                     "dry_run": dry_run,
+                    "note": "imported items receive fresh UUIDs; re-running the same export creates duplicates",
                 }))?
             );
         }

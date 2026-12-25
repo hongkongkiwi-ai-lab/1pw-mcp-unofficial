@@ -1747,3 +1747,105 @@ async fn bitwarden_live_sync_roundtrip() {
         snapshot.ciphers.len()
     );
 }
+
+#[tokio::test]
+async fn bitwarden_import_maps_camelcase_and_field_types() {
+    // Drives the built binary end-to-end: import a standard Bitwarden export and verify
+    // camelCase card keys, hidden (type 1) custom fields, and login-object validation.
+    let bin = env!("CARGO_BIN_EXE_password-manager-mcp");
+    let dir = std::env::temp_dir().join(format!("pm-import-e2e-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let sk = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"; // 34 uppercase alphanumerics
+    let status = std::process::Command::new(bin)
+        .args([
+            "init-demo",
+            "--out",
+            &dir.join("vault.1pw.json").to_string_lossy(),
+            "--email",
+            "dev@example.com",
+            "--password",
+            "correct-horse-battery-staple",
+            "--secret-key",
+            sk,
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let export = json!({
+        "encrypted": false,
+        "folders": [],
+        "items": [
+            {"id": "c1", "type": 3, "name": "Visa", "card": {
+                "cardholderName": "A. Holder", "brand": "visa", "number": "4111111111111111",
+                "expMonth": "12", "expYear": "2029", "code": "123"
+            }},
+            {"id": "h1", "type": 1, "name": "Hidden Field Login",
+             "login": {"username": "u", "password": "p-with-length-16x"},
+             "fields": [{"name": "secret-attr", "value": "hidden-value", "type": 1}]},
+            {"id": "n1", "type": 1, "name": "Login Without Login Object"}
+        ]
+    });
+    let export_path = dir.join("export.json");
+    std::fs::write(&export_path, serde_json::to_string(&export).unwrap()).unwrap();
+
+    let run = |args: &[&str]| {
+        let mut cmd = std::process::Command::new(bin);
+        cmd.env("OP1_SNAPSHOT", dir.join("vault.1pw.json"))
+            .env("OP1_EMAIL", "dev@example.com")
+            .env("OP1_PASSWORD", "correct-horse-battery-staple")
+            .env("OP1_SECRET_KEY", sk)
+            .args(args);
+        cmd.output().unwrap()
+    };
+    let summary = run(&[
+        "import",
+        "--file",
+        &export_path.to_string_lossy(),
+        "--vault",
+        "Dev-Agents",
+    ]);
+    let summary_json: serde_json::Value = serde_json::from_slice(&summary.stdout).unwrap();
+    assert_eq!(
+        summary_json["imported"],
+        json!(2),
+        "card + hidden-field login imported"
+    );
+    assert_eq!(
+        summary_json["skipped"],
+        json!(1),
+        "login without login object skipped"
+    );
+    assert_eq!(
+        summary_json["skipped_items"][0]["title"],
+        json!("Login Without Login Object")
+    );
+
+    // Card number must be present as a concealed field (verify via get with reveal).
+    let card: serde_json::Value =
+        serde_json::from_slice(&run(&["get", "Visa", "--reveal"]).stdout).unwrap();
+    let card_fields = card["details"]["fields"].as_array().unwrap();
+    assert!(card_fields.iter().any(|f| f["id"] == "card_number"
+        && f["type"] == "CONCEALED"
+        && f["value"] == "4111111111111111"));
+    assert!(
+        card_fields
+            .iter()
+            .any(|f| f["label"] == "cardholder" && f["value"] == "A. Holder")
+    );
+
+    // Hidden custom field must be CONCEALED (type discriminator 1).
+    let hidden: serde_json::Value =
+        serde_json::from_slice(&run(&["get", "Hidden Field Login", "--reveal"]).stdout).unwrap();
+    let hidden_fields = hidden["details"]["fields"].as_array().unwrap();
+    let attr = hidden_fields
+        .iter()
+        .find(|f| f["label"] == "secret-attr")
+        .expect("custom field imported");
+    assert_eq!(
+        attr["type"], "CONCEALED",
+        "type-1 custom field must be concealed"
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
+}

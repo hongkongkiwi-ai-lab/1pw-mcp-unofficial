@@ -1646,7 +1646,10 @@ async fn prompt_linux_dialog(
     );
     // zenity: OK prints nothing and exits 0; --extra-button prints the button text and exits
     // non-zero. Termination/signal and failed exec print nothing non-affirmative -> Deny.
-    let mut zenity = dialog_command("/usr/bin/zenity")
+    // Bind the owned Command BEFORE calling arg(): chaining arg() on a temporary borrows
+    // from a dropped value (E0716).
+    let mut zenity = dialog_command("/usr/bin/zenity");
+    zenity
         .arg("--question")
         .arg("--no-markup")
         .arg("--title=password-manager-mcp Approval")
@@ -1654,7 +1657,7 @@ async fn prompt_linux_dialog(
         .arg("--ok-label=Approve Once")
         .arg("--cancel-label=Deny");
     if allow_session {
-        zenity = zenity.arg("--extra-button=Approve Session");
+        zenity.arg("--extra-button=Approve Session");
     }
     if let Ok(out) = zenity.output().await {
         let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();

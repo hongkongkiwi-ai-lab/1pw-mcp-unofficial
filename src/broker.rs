@@ -252,19 +252,39 @@ impl VaultBroker {
     fn persistent_device_id(email: &str, server_url: &str) -> String {
         // Persist only under the user's home dir (HOME on Unix, USERPROFILE on Windows);
         // never world-writable /tmp. Without a home dir we degrade to a throwaway UUID.
-        let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+        // Empty-string HOME must not suppress the USERPROFILE fallback.
+        let home = std::env::var_os("HOME")
+            .filter(|h| !h.is_empty())
+            .or_else(|| std::env::var_os("USERPROFILE").filter(|h| !h.is_empty()));
         let Some(home) = home else {
             return uuid::Uuid::new_v4().to_string();
         };
         let dir = std::path::PathBuf::from(home).join(".password-manager-mcp");
         let _ = std::fs::create_dir_all(&dir);
-        // Key on normalized email + server origin: the same email on two servers (or with
-        // different casing) must not share a device identity.
-        let digest = crate::auth::sha256_hex(&format!(
-            "{}|{}",
-            email.trim().to_ascii_lowercase(),
-            server_url.to_ascii_lowercase()
-        ));
+        // Key on normalized email + parsed server ORIGIN (scheme://host[:non-default-port]),
+        // so equivalent origins with default ports or irrelevant URL paths share identity
+        // while different servers never do.
+        let origin = {
+            let rest = match server_url.split_once("://") {
+                Some((_, after)) => after,
+                None => server_url,
+            };
+            let host_part = rest.split('/').next().unwrap_or(rest);
+            let (host, port) = match host_part.rsplit_once(':') {
+                Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) => (h, p),
+                _ => (host_part, ""),
+            };
+            let default_port = server_url.starts_with("http://") && port == "80"
+                || server_url.starts_with("https://") && port == "443";
+            let scheme = server_url.split("://").next().unwrap_or("https");
+            if port.is_empty() || default_port {
+                format!("{scheme}://{}", host.to_ascii_lowercase())
+            } else {
+                format!("{scheme}://{}:{port}", host.to_ascii_lowercase())
+            }
+        };
+        let digest =
+            crate::auth::sha256_hex(&format!("{}|{}", email.trim().to_ascii_lowercase(), origin));
         let file = dir.join(format!("device-{}.uuid", &digest[..16]));
         if let Ok(existing) = std::fs::read_to_string(&file) {
             let trimmed = existing.trim().to_string();
@@ -273,39 +293,60 @@ impl VaultBroker {
             }
         }
         let id = uuid::Uuid::new_v4().to_string();
-        // Race-safe exclusive create: concurrent first unlocks re-read the winner's UUID
-        // instead of each minting a different one. Atomic 0600 (symlink-safe, no 0644 window).
-        #[cfg(unix)]
-        {
-            use std::io::Write;
-            use std::os::unix::fs::OpenOptionsExt;
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&file)
-                .and_then(|mut f| {
-                    f.write_all(id.as_bytes())?;
-                    f.sync_all()
-                }) {
-                Ok(()) => return id,
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    if let Ok(existing) = std::fs::read_to_string(&file) {
-                        let trimmed = existing.trim().to_string();
-                        if trimmed.len() == 36
-                            && trimmed.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
-                        {
-                            return trimmed;
-                        }
+        // Race-safe exclusive create: concurrent first unlocks converge on the winner's
+        // UUID (create_new + fsync; a competitor that observes an in-progress empty file
+        // retries the read). A truncated/invalid file is regenerated atomically.
+        let valid = |s: &str| {
+            let t = s.trim();
+            t.len() == 36 && t.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+        };
+        for _ in 0..3 {
+            if let Ok(existing) = std::fs::read_to_string(&file)
+                && valid(&existing)
+            {
+                return existing.trim().to_string();
+            }
+            #[cfg(unix)]
+            {
+                use std::io::Write;
+                use std::os::unix::fs::OpenOptionsExt;
+                match std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&file)
+                    .and_then(|mut f| {
+                        f.write_all(id.as_bytes())?;
+                        f.sync_all()
+                    }) {
+                    Ok(()) => return id,
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        // Creator may not have flushed yet; brief backoff then re-read.
+                        std::thread::sleep(std::time::Duration::from_millis(50));
                     }
+                    Err(_) => break,
                 }
-                Err(_) => {}
+            }
+            #[cfg(not(unix))]
+            {
+                match std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&file)
+                    .and_then(|mut f| {
+                        use std::io::Write;
+                        f.write_all(id.as_bytes())
+                    }) {
+                    Ok(()) => return id,
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                    Err(_) => break,
+                }
             }
         }
-        #[cfg(not(unix))]
-        {
-            let _ = std::fs::write(&file, &id);
-        }
+        // Existing file invalid or unwritable: regenerate atomically (rename replaces).
+        let _ = crate::store::write_atomic_0600(&file, id.as_bytes());
         id
     }
 
@@ -504,6 +545,21 @@ impl VaultBroker {
     }
 
     /// Resolve a vault UUID to its human-readable vault name (for policy rule matching & audit logs).
+    /// Resolve a vault name-or-UUID to its canonical vault NAME so policy rules match
+    /// identically whether the caller passed `Dev-Agents` or its UUID.
+    pub async fn resolve_vault_name(&self, name_or_uuid: &str) -> Result<String> {
+        let items = self.list_vaults().await?;
+        if let Some(v) = items
+            .iter()
+            .find(|v| v.uuid == name_or_uuid || v.name.eq_ignore_ascii_case(name_or_uuid))
+        {
+            return Ok(v.name.clone());
+        }
+        Err(OpError::NotFound(format!(
+            "vault '{name_or_uuid}' not found or not allowed"
+        )))
+    }
+
     pub async fn vault_name_for_uuid(&self, vault_uuid: &str) -> Option<String> {
         let guard = self.inner.read().await;
         if let Some(name) = guard
@@ -1183,16 +1239,24 @@ fn extract_primary_secret(it: &DecryptedItem) -> Option<String> {
             || l.contains("one-time password")
             || l.contains("totp")
     };
+    // Accept the secret-bearing types seen in the wild: redacted CONCEALED, native B5 "P",
+    // and section k/v fields with no explicit type but a value.
     let concealed_value = |f: &Value| -> Option<String> {
-        if f.get("type").and_then(|t| t.as_str()) != Some("CONCEALED") {
+        let t = f.get("type").and_then(|t| t.as_str());
+        if !matches!(t, None | Some("CONCEALED") | Some("P")) {
             return None;
         }
+        // B5 section fields carry the value under "v"; op-style fields under "value".
         f.get("value")
+            .or_else(|| f.get("v"))
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
             .map(str::to_string)
     };
-    let fields = it.details.get("fields")?.as_array()?;
+    // Top-level fields may be absent entirely on sections-only items; do not bail early.
+    let empty = Vec::new();
+    let fields = it.details.get("fields").and_then(|f| f.as_array());
+    let fields = fields.unwrap_or(&empty);
     fn id_of(f: &Value) -> &str {
         f.get("id").and_then(|v| v.as_str()).unwrap_or_default()
     }
@@ -1213,38 +1277,49 @@ fn extract_primary_secret(it: &DecryptedItem) -> Option<String> {
     {
         return Some(v);
     }
-    // 2. Conventional password/credential ids and labels.
+    // 2. Conventional password/credential ids and labels. Name-matching candidates that
+    // fail type/value checks are skipped so a later valid credential still wins.
     if let Some(v) = fields
         .iter()
-        .find(|f| {
+        .filter(|f| {
             let id = id_of(f);
             let label = label_of(f).to_ascii_lowercase();
             !excluded(id, &label)
                 && (matches!(id, "password" | "credential" | "passphrase")
                     || label.contains("password")
-                    || label.contains("passphrase"))
+                    || label.contains("passphrase")
+                    || label.contains("credential"))
         })
-        .and_then(concealed_value)
+        .find_map(concealed_value)
     {
         return Some(v);
     }
-    // 3. Fields nested in sections (B5 section layout).
+    // 3. Fields nested in sections (B5 section layout: k = label, n = id, v = value).
     if let Some(sections) = it.details.get("sections").and_then(|s| s.as_array()) {
         for section in sections {
             if let Some(section_fields) = section.get("fields").and_then(|f| f.as_array()) {
                 for f in section_fields {
-                    let id = f.get("id").and_then(|v| v.as_str()).unwrap_or_default();
+                    let id = f
+                        .get("n")
+                        .or_else(|| f.get("id"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default();
                     let label = f
-                        .get("label")
+                        .get("k")
+                        .or_else(|| f.get("label"))
                         .and_then(|v| v.as_str())
                         .unwrap_or_default()
                         .to_string();
                     let value = f
-                        .get("value")
+                        .get("v")
+                        .or_else(|| f.get("value"))
                         .and_then(|v| v.as_str())
                         .filter(|s| !s.is_empty())
                         .map(str::to_string);
-                    if f.get("type").and_then(|t| t.as_str()) == Some("CONCEALED")
+                    let field_type = f.get("type").and_then(|t| t.as_str()).unwrap_or_default();
+                    // B5 section types: "C" = concealed, "P" = password.
+                    let secret_typed = matches!(field_type, "" | "C" | "P" | "CONCEALED");
+                    if secret_typed
                         && value.is_some()
                         && !excluded(id, &label)
                         && (matches!(id, "password" | "credential")

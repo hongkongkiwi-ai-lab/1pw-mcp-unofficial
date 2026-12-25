@@ -1556,14 +1556,15 @@ async fn mcp_http(
         )
         .await
         {
+            // Broadcast only when the lock actually succeeded (denied locks change nothing).
+            let lock_succeeded = is_lock_tool && resp.error.is_none();
             responses.push(resp);
-        }
-        if is_lock_tool {
-            // Tool-level Kill Switch: notify SSE subscribers that tool availability changed.
-            let _ = state.mcp_events.send(json!({
-                "jsonrpc": "2.0",
-                "method": "notifications/tools/list_changed"
-            }));
+            if lock_succeeded {
+                let _ = state.mcp_events.send(json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/tools/list_changed"
+                }));
+            }
         }
         if is_initialize && new_session.is_none() {
             let session_id = format!("mcp_{}", uuid::Uuid::new_v4().simple());

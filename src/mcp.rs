@@ -970,11 +970,20 @@ async fn dispatch_tool(
                 .list_items_filtered(vault, category, tag)
                 .await
                 .map_err(|e| e.to_string())?;
-            let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-            let limit = args
-                .get("limit")
-                .and_then(|v| v.as_u64())
-                .map(|v| v.min(1000) as usize);
+            // Strict pagination args: negative/fractional values are tool errors, not absences.
+            let parse_page = |key: &str| -> std::result::Result<Option<u64>, String> {
+                match args.get(key) {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(v) if v.is_u64() => Ok(v.as_u64()),
+                    Some(_) => Err(format!("'{key}' must be a non-negative integer")),
+                }
+            };
+            let offset_req = parse_page("offset")?;
+            let limit_req = parse_page("limit")?;
+            let paginated = offset_req.is_some() || limit_req.is_some();
+            let offset = offset_req.unwrap_or(0) as usize;
+            // Schema-documented default page size when paginating without an explicit limit.
+            let limit = limit_req.map(|v| v.min(1000) as usize);
             let mut summaries = Vec::new();
             for it in &items {
                 let vname = broker
@@ -989,9 +998,13 @@ async fn dispatch_tool(
             let mut page: Vec<Value> = summaries
                 .into_iter()
                 .skip(offset)
-                .take(limit.unwrap_or(usize::MAX))
+                .take(if paginated {
+                    limit.unwrap_or(200)
+                } else {
+                    usize::MAX
+                })
                 .collect();
-            if limit.is_some() || offset > 0 {
+            if paginated {
                 Ok(json!({
                     "items": page,
                     "total": total,

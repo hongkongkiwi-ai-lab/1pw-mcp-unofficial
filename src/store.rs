@@ -301,20 +301,27 @@ pub fn write_atomic_0600(path: &Path, bytes: &[u8]) -> Result<()> {
         path.file_name().and_then(|n| n.to_str()).unwrap_or("out"),
         uuid::Uuid::new_v4().simple()
     ));
+    // Temp filenames include a fresh UUID so create_new collisions are practically
+    // impossible; if exclusive creation still fails (pre-existing file), leave that
+    // file untouched — this invocation does not own it.
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
+        let mut created = false;
         let write_result = (|| -> std::io::Result<()> {
             let mut f = std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .mode(0o600)
                 .open(&tmp)?;
+            created = true;
             f.write_all(bytes)?;
             f.sync_all()
         })();
         if let Err(e) = write_result {
-            let _ = std::fs::remove_file(&tmp);
+            if created {
+                let _ = std::fs::remove_file(&tmp);
+            }
             return Err(crate::error::OpError::Protocol(format!(
                 "failed to write temp file: {e}"
             )));
@@ -324,16 +331,20 @@ pub fn write_atomic_0600(path: &Path, bytes: &[u8]) -> Result<()> {
     {
         // Exclusive creation (no clobber); Windows ACLs inherit the parent dir's user
         // permissions, which is the best available without the windows-rs ACL APIs.
+        let mut created = false;
         let write_result = (|| -> std::io::Result<()> {
             use std::io::Write;
             let mut f = std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&tmp)?;
+            created = true;
             f.write_all(bytes)
         })();
         if let Err(e) = write_result {
-            let _ = std::fs::remove_file(&tmp);
+            if created {
+                let _ = std::fs::remove_file(&tmp);
+            }
             return Err(crate::error::OpError::Protocol(format!(
                 "failed to write temp file: {e}"
             )));
