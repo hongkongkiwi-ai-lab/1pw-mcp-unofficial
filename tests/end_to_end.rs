@@ -1560,3 +1560,156 @@ async fn ssh_agent_lists_and_signs_without_exposing_private_key() {
     // 3. The private key never appears in any output of the sign path.
     assert!(!String::from_utf8_lossy(&sig).contains("BEGIN OPENSSH"));
 }
+
+#[tokio::test]
+async fn mcp_2025_06_18_transport_features() {
+    let sk = SecretKey::generate();
+    let snap = EncryptedSnapshot::create_demo(
+        "agent@example.com",
+        "correct-horse-battery-staple",
+        &sk,
+        1_000,
+    )
+    .unwrap();
+    let auk = AccountUnlockKey::new("agent@example.com", "correct-horse-battery-staple", sk);
+    use password_manager_mcp::policy::PolicyEngine;
+    let broker = VaultBroker::with_policy(
+        vec!["Dev-Agents".into()],
+        None,
+        PolicyEngine::permissive_default(),
+    );
+    broker
+        .unlock_from_snapshot(&auk, &snap, "mcp-transport")
+        .await
+        .unwrap();
+    let state = AppState::new(broker, Some("transport-tok".into()));
+    let app = build_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    // 1. initialize negotiates the newest protocol version and issues a session id.
+    let init: serde_json::Value = client
+        .post(format!("{base}/mcp"))
+        .bearer_auth("transport-tok")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "t", "version": "0" } }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(init["result"]["protocolVersion"], json!("2025-06-18"));
+    assert!(init["result"]["capabilities"]["resources"].is_object());
+    assert!(init["result"]["capabilities"]["prompts"].is_object());
+
+    // Older clients get their requested version echoed back.
+    let legacy: serde_json::Value = client
+        .post(format!("{base}/mcp"))
+        .bearer_auth("transport-tok")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2024-11-05" }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(legacy["result"]["protocolVersion"], json!("2024-11-05"));
+
+    // 2. Batch array support: multiple requests in one POST, responses in order.
+    let batch: serde_json::Value = client
+        .post(format!("{base}/mcp"))
+        .bearer_auth("transport-tok")
+        .json(&json!([
+            { "jsonrpc": "2.0", "id": 1, "method": "ping" },
+            { "jsonrpc": "2.0", "id": 2, "method": "prompts/list" }
+        ]))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(batch.as_array().unwrap().len(), 2);
+    assert_eq!(batch[0]["result"], json!({}));
+    assert!(batch[1]["result"]["prompts"].as_array().unwrap().len() >= 2);
+
+    // 3. Prompts + resources.
+    let prompt: serde_json::Value = client
+        .post(format!("{base}/mcp"))
+        .bearer_auth("transport-tok")
+        .json(&json!({
+            "jsonrpc": "2.0", "id": 3, "method": "prompts/get",
+            "params": { "name": "rotate-a-secret" }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!prompt["result"]["messages"].as_array().unwrap().is_empty());
+
+    let resources: serde_json::Value = client
+        .post(format!("{base}/mcp"))
+        .bearer_auth("transport-tok")
+        .json(&json!({ "jsonrpc": "2.0", "id": 4, "method": "resources/list" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let resource_list = resources["result"]["resources"].as_array().unwrap();
+    assert!(
+        resource_list
+            .iter()
+            .any(|r| r["uri"] == json!("pm://Dev-Agents"))
+    );
+
+    let read: serde_json::Value = client
+        .post(format!("{base}/mcp"))
+        .bearer_auth("transport-tok")
+        .json(&json!({
+            "jsonrpc": "2.0", "id": 5, "method": "resources/read",
+            "params": { "uri": "pm://Dev-Agents" }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let text = read["result"]["contents"][0]["text"].as_str().unwrap();
+    let summaries: serde_json::Value = serde_json::from_str(text).unwrap();
+    assert!(
+        summaries
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["title"] == json!("GitHub Personal Access Token"))
+    );
+
+    // 4. GET /mcp without a session id is rejected (spec: Bad Request).
+    let no_session = client
+        .get(format!("{base}/mcp"))
+        .bearer_auth("transport-tok")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_session.status(), 400);
+}

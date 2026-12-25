@@ -183,6 +183,20 @@ password-manager-mcp generate --length 32        # cryptographically random pass
 password-manager-mcp generate --pin --length 6   # numeric PIN
 ```
 
+### 5. SSH Agent (sign with vault keys — never expose private key bytes)
+
+```bash
+password-manager-mcp ssh-agent --snapshot ./vault.1pw.json --email dev@example.com --keychain
+# in another shell:
+export SSH_AUTH_SOCK="$HOME/.password-manager-mcp/agent.sock"
+ssh-add -l                        # lists vault SSH keys (public material only)
+git push                          # signs with your vault key under ssh_sign policy approval
+```
+
+Signing goes through the policy engine under the `ssh_sign` mode: the starter policy grants a
+30-minute session lease per key after the first approval, and private key bytes never leave the
+broker process. Ed25519 and RSA (SHA-256/SHA-512) are supported.
+
 ---
 
 ## MCP Client Setup (Claude Desktop, Cursor, Claude Code, T3 Code)
@@ -283,6 +297,7 @@ Additional hardening shipped in this release:
 | `op_get_otp` | Yes | Generate a live RFC 6238 TOTP code without exposing the TOTP seed |
 | `op_get_note` | Yes | Read plaintext notes (`notesPlain`) from Secure Notes or items |
 | `op_get_ssh_key` | Yes | Read SSH public key, fingerprint, and key type (`include_private=true` subject to `RawReveal` + guardrails) |
+| `op_ssh_sign` | Yes | Sign an SSH challenge (SSH-agent signature blob, base64) with a vault key **without exposing private key material** (`ssh_sign` mode) |
 | `op_create_item` | No | Create a new encrypted item in an allowed vault (`Write` mode, atomic `0600` persistence) |
 | `op_rotate_field` | No | Rotate a secret field, preserving the previous value in `passwordHistory` (`Write` mode) |
 | `op_list_leases` | Yes | List active scoped session leases |
@@ -293,6 +308,8 @@ Additional hardening shipped in this release:
 ---
 
 ## HTTP REST & Streamable MCP API
+
+`POST /mcp` implements the MCP **2025-06-18** Streamable HTTP profile (version negotiation, `Mcp-Session-Id` sessions, SSE notifications, JSON-RPC batches, `prompts`, metadata-only `resources`, `structuredContent`); older clients (`2024-11-05`, `2025-03-26`) are negotiated down automatically.
 
 All endpoints except `/health`, `/ui`, and signed `/api/v1/approvals/{id}/callback` require authentication via Global Token (`Authorization: Bearer` / `X-API-Key`), Scoped SHA-256 API Token (`[[api_tokens]]`), Standalone Lease (`Authorization: Lease` / `X-OP1-Lease`), opt-in Trusted Reverse Proxy Header (`--trust-proxy-header` + `--trusted-proxy-cidrs`), or local Unix Domain Socket.
 
@@ -319,6 +336,9 @@ All endpoints except `/health`, `/ui`, and signed `/api/v1/approvals/{id}/callba
 | `GET / POST /api/v1/approvals/{id}/callback` | Two-step signed webhook confirmation (`GET` preview, `POST` execute) |
 | `GET /api/v1/audit?limit=50` | Tail SHA-256 hash-chained audit entries |
 | `POST /mcp` | Streamable HTTP MCP JSON-RPC 2.0 endpoint |
+| `GET /mcp` | 2025-06-18 Server-Sent Events notifications stream (requires `Mcp-Session-Id`; pushes approval requests) |
+| `DELETE /mcp` | 2025-06-18 client-initiated session termination |
+| `GET /metrics` | Prometheus exposition (broker state, leases, pending approvals, auth counters; admin token) |
 
 ---
 
@@ -337,6 +357,7 @@ All endpoints except `/health`, `/ui`, and signed `/api/v1/approvals/{id}/callba
 | `lease mint` | HMAC-SHA256 capability tokens for CI |
 | `auth store/status/delete` | OS Keychain slots (password, secret_key, api_token, lease_secret) |
 | `audit verify` / `audit tail` | Verify or inspect the hash-chained audit log |
+| `ssh-agent` | In-process SSH agent over `SSH_AUTH_SOCK` (signs with vault keys; `ssh_sign` policy mode) |
 | `serve` / `mcp-stdio` / `tray` / `service install` | Daemon, MCP stdio, menu bar, launchd/systemd |
 | `install-mcp --mint-token` | Per-client scoped MCP config + token |
 | `completions --shell <shell>` | Shell completions (bash, zsh, fish, powershell) |

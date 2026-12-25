@@ -111,6 +111,10 @@ pub struct AppState {
     pub auth_limiter: Arc<AuthRateLimiter>,
     /// Process start time (for uptime metrics).
     pub started: std::time::Instant,
+    /// MCP 2025-06-18 session ids issued via `Mcp-Session-Id`.
+    pub mcp_sessions: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    /// Server -> SSE notification hub (approval requests etc.).
+    pub mcp_events: tokio::sync::broadcast::Sender<Value>,
 }
 
 impl AppState {
@@ -125,6 +129,8 @@ impl AppState {
             trusted_proxy_cidrs: Vec::new(),
             auth_limiter: Arc::new(AuthRateLimiter::default()),
             started: std::time::Instant::now(),
+            mcp_sessions: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            mcp_events: tokio::sync::broadcast::channel(64).0,
         }
     }
 
@@ -469,7 +475,10 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/v1/audit", get(api_audit_tail))
         .route("/metrics", get(api_metrics))
-        .route("/mcp", post(mcp_http))
+        .route(
+            "/mcp",
+            post(mcp_http).get(mcp_sse).delete(mcp_delete_session),
+        )
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             trusted_proxy_guard,
@@ -1469,15 +1478,18 @@ async fn api_audit_tail(
     Ok(Json(serde_json::to_value(entries).unwrap()))
 }
 
-/// Streamable HTTP MCP JSON-RPC 2.0 endpoint (`POST /mcp`).
+/// Streamable HTTP MCP JSON-RPC 2.0 endpoint (`POST /mcp`, single message or batch array).
+/// `initialize` responses carry a `Mcp-Session-Id` header (2025-06-18 sessions).
 async fn mcp_http(
     State(state): State<AppState>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, Response> {
     let auth_id = check_auth(&state, &headers).await?;
-    let req: JsonRpcRequest = match serde_json::from_slice(&body) {
-        Ok(r) => r,
+    let caller = extract_caller_for(&headers, &auth_id);
+    let lease = extract_lease_token(&headers);
+    let parsed: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
         Err(e) => {
             return Ok(Json(JsonRpcResponse::err(
                 None,
@@ -1487,25 +1499,157 @@ async fn mcp_http(
             .into_response());
         }
     };
-    let caller = extract_caller_for(&headers, &auth_id);
-    let lease = extract_lease_token(&headers);
-    match handle_mcp_request_with_auth(
-        &state.broker,
-        req,
-        &caller,
-        lease.as_deref(),
-        Some(&auth_id),
-    )
-    .await
+    let mut new_session: Option<String> = None;
+    let batch = parsed.is_array();
+    let items: Vec<Value> = if batch {
+        parsed.as_array().cloned().unwrap_or_default()
+    } else {
+        vec![parsed]
+    };
+    let mut responses: Vec<JsonRpcResponse> = Vec::new();
+    for item in items {
+        let Ok(req) = serde_json::from_value::<JsonRpcRequest>(item) else {
+            responses.push(JsonRpcResponse::err(
+                None,
+                -32700,
+                "Parse error: invalid JSON-RPC message".to_string(),
+            ));
+            continue;
+        };
+        let is_initialize = req.method == "initialize";
+        if let Some(resp) = handle_mcp_request_with_auth(
+            &state.broker,
+            req,
+            &caller,
+            lease.as_deref(),
+            Some(&auth_id),
+        )
+        .await
+        {
+            responses.push(resp);
+        }
+        if is_initialize && new_session.is_none() {
+            let session_id = format!("mcp_{}", uuid::Uuid::new_v4().simple());
+            state
+                .mcp_sessions
+                .lock()
+                .unwrap()
+                .insert(session_id.clone());
+            new_session = Some(session_id);
+        }
+    }
+    let mut resp = if responses.is_empty() {
+        StatusCode::ACCEPTED.into_response()
+    } else if batch {
+        Json(Value::Array(
+            responses
+                .iter()
+                .map(|r| serde_json::to_value(r).unwrap_or(Value::Null))
+                .collect(),
+        ))
+        .into_response()
+    } else {
+        Json(responses.remove(0)).into_response()
+    };
+    if let Some(session_id) = new_session
+        && let Ok(v) = HeaderValue::from_str(&session_id)
     {
-        Some(resp) => Ok((StatusCode::OK, Json(resp)).into_response()),
-        None => Ok(StatusCode::ACCEPTED.into_response()),
+        resp.headers_mut().insert("mcp-session-id", v);
+    }
+    Ok(resp)
+}
+
+/// MCP 2025-06-18 `GET /mcp`: Server-Sent Events stream delivering server-initiated
+/// notifications (e.g. `notifications/message` for pending approval requests).
+async fn mcp_sse(State(state): State<AppState>, headers: HeaderMap) -> Result<Response, Response> {
+    check_auth(&state, &headers).await?;
+    let session_id = headers
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let Some(session_id) = session_id else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "missing Mcp-Session-Id header (call initialize first)" })),
+        )
+            .into_response());
+    };
+    if !state.mcp_sessions.lock().unwrap().contains(&session_id) {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "unknown or expired MCP session" })),
+        )
+            .into_response());
+    }
+    let mut rx = state.mcp_events.subscribe();
+    let stream = async_stream::stream! {
+        loop {
+            match rx.recv().await {
+                Ok(v) => {
+                    yield Ok::<_, std::convert::Infallible>(
+                        axum::response::sse::Event::default()
+                            .event("message")
+                            .data(v.to_string()),
+                    );
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    continue; // skip missed notifications
+                }
+                Err(_) => break, // hub closed
+            }
+        }
+    };
+    let sse = axum::response::Sse::new(stream).keep_alive(
+        axum::response::sse::KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("keep-alive"),
+    );
+    Ok(sse.into_response())
+}
+
+/// MCP 2025-06-18 `DELETE /mcp`: client-initiated session termination.
+async fn mcp_delete_session(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = check_auth(&state, &headers).await {
+        return resp;
+    }
+    if let Some(session_id) = headers.get("mcp-session-id").and_then(|v| v.to_str().ok()) {
+        state.mcp_sessions.lock().unwrap().remove(session_id);
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+/// Poll pending approvals and broadcast `notifications/message` frames to SSE sessions.
+async fn mcp_approval_notifier(broker: VaultBroker, events: tokio::sync::broadcast::Sender<Value>) {
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    loop {
+        let pendings = broker.policy().list_pending().await;
+        for p in pendings {
+            if seen.insert(p.req_id.clone()) {
+                let _ = events.send(json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/message",
+                    "params": {
+                        "level": "warning",
+                        "message": format!("approval requested: {} {} {} (risk {} {}); approve via POST /api/v1/approvals/{}/approve or the /ui Control Plane",
+                            p.caller, p.mode.as_str(),
+                            p.item.as_deref().unwrap_or("*"),
+                            p.risk_level, p.risk_score, p.req_id),
+                        "req_id": p.req_id
+                    }
+                }));
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
     }
 }
 
 pub async fn serve(bind: SocketAddr, state: AppState) -> std::io::Result<()> {
     disable_core_dumps();
     let broker_for_shutdown = state.broker.clone();
+    tokio::spawn(mcp_approval_notifier(
+        state.broker.clone(),
+        state.mcp_events.clone(),
+    ));
     let app = build_router(state)
         .layer(axum::Extension(TransportKind::Tcp))
         .into_make_service_with_connect_info::<SocketAddr>();
@@ -1545,6 +1689,10 @@ fn disable_core_dumps() {
 #[cfg(unix)]
 pub async fn serve_uds(socket_path: &std::path::Path, state: AppState) -> std::io::Result<()> {
     disable_core_dumps();
+    tokio::spawn(mcp_approval_notifier(
+        state.broker.clone(),
+        state.mcp_events.clone(),
+    ));
     use std::os::unix::fs::PermissionsExt;
     if let Some(parent) = socket_path.parent()
         && !parent.as_os_str().is_empty()

@@ -97,17 +97,38 @@ pub async fn handle_mcp_request_with_auth(
     let id = req.id.clone();
 
     let resp = match req.method.as_str() {
-        "initialize" => JsonRpcResponse::ok(
-            id,
-            json!({
-                "protocolVersion": "2024-11-05",
-                "capabilities": { "tools": { "listChanged": false } },
-                "serverInfo": {
-                    "name": "password-manager-mcp",
-                    "version": env!("CARGO_PKG_VERSION")
-                }
-            }),
-        ),
+        "initialize" => {
+            // 2025-06-18 negotiation: echo the client's requested version when supported,
+            // otherwise advertise the newest version this server implements.
+            const SUPPORTED_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
+            let requested = req
+                .params
+                .as_ref()
+                .and_then(|p| p.get("protocolVersion"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("2025-06-18");
+            let negotiated = if SUPPORTED_VERSIONS.contains(&requested) {
+                requested
+            } else {
+                "2025-06-18"
+            };
+            JsonRpcResponse::ok(
+                id,
+                json!({
+                    "protocolVersion": negotiated,
+                    "capabilities": {
+                        "tools": { "listChanged": false },
+                        "resources": { "subscribe": false, "listChanged": false },
+                        "prompts": { "listChanged": false }
+                    },
+                    "serverInfo": {
+                        "name": "password-manager-mcp",
+                        "version": env!("CARGO_PKG_VERSION")
+                    },
+                    "instructions": "Secret broker for 1Password & Bitwarden. Prefer blind injection tools (pm_write_env_file, pm_http_request, run) over returning raw secrets into model context."
+                }),
+            )
+        }
         "ping" => JsonRpcResponse::ok(id, json!({})),
         "tools/list" => JsonRpcResponse::ok(id, json!({ "tools": tool_definitions() })),
         "tools/call" => {
@@ -121,16 +142,25 @@ pub async fn handle_mcp_request_with_auth(
                 .cloned()
                 .unwrap_or_else(|| json!({}));
             match dispatch_tool(broker, name, &args, caller, capability_token, auth_id).await {
-                Ok(val) => JsonRpcResponse::ok(
-                    id,
-                    json!({
+                Ok(val) => {
+                    // 2025-06-18 structured content: machine-readable mirror of the text payload.
+                    let structured = if val.is_object() || val.is_array() {
+                        Some(val.clone())
+                    } else {
+                        None
+                    };
+                    let mut result = json!({
                         "content": [{
                             "type": "text",
                             "text": serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string())
                         }],
                         "isError": false
-                    }),
-                ),
+                    });
+                    if let Some(sc) = structured {
+                        result["structuredContent"] = sc;
+                    }
+                    JsonRpcResponse::ok(id, result)
+                }
                 Err(msg) => JsonRpcResponse::ok(
                     id,
                     json!({
@@ -138,6 +168,101 @@ pub async fn handle_mcp_request_with_auth(
                         "isError": true
                     }),
                 ),
+            }
+        }
+        "prompts/list" => JsonRpcResponse::ok(
+            id,
+            json!({
+                "prompts": [
+                    {
+                        "name": "rotate-a-secret",
+                        "description": "Rotate a stored secret and audit the change",
+                        "arguments": [
+                            { "name": "item", "description": "Item UUID or exact title", "required": true },
+                            { "name": "field", "description": "Field to rotate (default: credential)", "required": false }
+                        ]
+                    },
+                    {
+                        "name": "inject-env-for-command",
+                        "description": "Draft a blind-injection command so secrets never enter model context",
+                        "arguments": [
+                            { "name": "command", "description": "Command to run with injected secrets", "required": true }
+                        ]
+                    }
+                ]
+            }),
+        ),
+        "prompts/get" => {
+            let params = req.params.unwrap_or_else(|| json!({}));
+            let name = params
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            match name {
+                "rotate-a-secret" => JsonRpcResponse::ok(
+                    id,
+                    json!({
+                        "description": "Rotate a stored secret",
+                        "messages": [{
+                            "role": "user",
+                            "content": {
+                                "type": "text",
+                                "text": "Use the op_rotate_field tool to rotate the requested item's secret field. Generate the new value server-side (omit --value) and report only the item title, new length, and rotation timestamp - never the new secret value."
+                            }
+                        }]
+                    }),
+                ),
+                "inject-env-for-command" => JsonRpcResponse::ok(
+                    id,
+                    json!({
+                        "description": "Blind-inject secrets into a command",
+                        "messages": [{
+                            "role": "user",
+                            "content": {
+                                "type": "text",
+                                "text": "Compose a `password-manager-mcp run` invocation (or pm_write_env_file tool call) that resolves each needed secret as an op:// URI environment variable. Never print resolved secret values; verify with the tool result only."
+                            }
+                        }]
+                    }),
+                ),
+                other => JsonRpcResponse::err(id, -32602, format!("Unknown prompt: {other}")),
+            }
+        }
+        "resources/list" => {
+            match list_resource_vaults(broker, caller, capability_token, auth_id).await {
+                Ok(resources) => JsonRpcResponse::ok(id, json!({ "resources": resources })),
+                Err(msg) => JsonRpcResponse::err(id, -32000, msg),
+            }
+        }
+        "resources/templates/list" => JsonRpcResponse::ok(
+            id,
+            json!({
+                "resourceTemplates": [
+                    {
+                        "uriTemplate": "pm://{vault}",
+                        "name": "Vault",
+                        "description": "Vault metadata and item summaries (no secret values)",
+                        "mimeType": "application/json"
+                    },
+                    {
+                        "uriTemplate": "pm://{vault}/{item}",
+                        "name": "Item",
+                        "description": "Redacted item summary (concealed values redacted; use tools for fields)",
+                        "mimeType": "application/json"
+                    }
+                ]
+            }),
+        ),
+        "resources/read" => {
+            let params = req.params.unwrap_or_else(|| json!({}));
+            let uri = params
+                .get("uri")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            match read_resource(broker, caller, capability_token, auth_id, &uri).await {
+                Ok(contents) => JsonRpcResponse::ok(id, json!({ "contents": [contents] })),
+                Err(msg) => JsonRpcResponse::err(id, -32000, msg),
             }
         }
         other => JsonRpcResponse::err(id, -32601, format!("Method not found: {other}")),
@@ -1600,6 +1725,110 @@ pub async fn resolve_op_uri_with_auth(
             item.title
         )
     })
+}
+
+/// MCP `resources/list`: expose vaults as metadata-only resources (never secret values).
+async fn list_resource_vaults(
+    broker: &VaultBroker,
+    caller: &str,
+    capability_token: Option<&str>,
+    auth_id: Option<&AuthIdentity>,
+) -> std::result::Result<Value, String> {
+    authorize_tool(
+        broker,
+        caller,
+        "mcp_list_resources",
+        None,
+        None,
+        None,
+        None,
+        vec![],
+        AccessMode::Metadata,
+        capability_token,
+        auth_id,
+    )
+    .await?;
+    let vaults = broker.list_vaults().await.map_err(|e| e.to_string())?;
+    let mut resources = Vec::new();
+    for v in vaults {
+        if !vault_allowed_by_identity(auth_id, &v.name, &v.uuid) {
+            continue;
+        }
+        resources.push(json!({
+            "uri": format!("pm://{}", v.name),
+            "name": v.name,
+            "description": format!("Vault {} (metadata only; secrets via tools)", v.uuid),
+            "mimeType": "application/json"
+        }));
+    }
+    Ok(Value::Array(resources))
+}
+
+/// MCP `resources/read`: metadata-only contents for `pm://{vault}` and `pm://{vault}/{item}`.
+async fn read_resource(
+    broker: &VaultBroker,
+    caller: &str,
+    capability_token: Option<&str>,
+    auth_id: Option<&AuthIdentity>,
+    uri: &str,
+) -> std::result::Result<Value, String> {
+    let rest = uri.strip_prefix("pm://").ok_or_else(|| {
+        format!(
+            "unsupported resource uri '{uri}' (expected pm://{{vault}} or pm://{{vault}}/{{item}})"
+        )
+    })?;
+    let (vault, item) = match rest.split_once('/') {
+        Some((v, i)) => (v.to_string(), Some(i.to_string())),
+        None => (rest.to_string(), None),
+    };
+    if vault.is_empty() {
+        return Err(format!("invalid resource uri '{uri}'"));
+    }
+    if !vault_allowed_by_identity(auth_id, &vault, &vault) {
+        return Err(format!(
+            "resource '{vault}' is not accessible with this credential"
+        ));
+    }
+    authorize_tool(
+        broker,
+        caller,
+        "mcp_read_resource",
+        Some(vault.clone()),
+        item.clone(),
+        None,
+        None,
+        vec![],
+        AccessMode::Metadata,
+        capability_token,
+        auth_id,
+    )
+    .await?;
+    match item {
+        Some(item_ref) => {
+            let it = broker
+                .get_item_scoped(&item_ref, Some(&vault), auth_identity_vaults(auth_id))
+                .await
+                .map_err(|e| e.to_string())?;
+            let summary = item_summary(&it);
+            Ok(json!({
+                "uri": uri,
+                "mimeType": "application/json",
+                "text": serde_json::to_string(&summary).unwrap_or_else(|_| "{}".into())
+            }))
+        }
+        None => {
+            let items = broker
+                .list_items_filtered(Some(&vault), None, None)
+                .await
+                .map_err(|e| e.to_string())?;
+            let summaries: Vec<Value> = items.iter().map(item_summary).collect();
+            Ok(json!({
+                "uri": uri,
+                "mimeType": "application/json",
+                "text": serde_json::to_string(&summaries).unwrap_or_else(|_| "[]".into())
+            }))
+        }
+    }
 }
 
 /// Run the MCP server over newline-delimited JSON-RPC 2.0 on stdin/stdout (2 MiB line cap).
