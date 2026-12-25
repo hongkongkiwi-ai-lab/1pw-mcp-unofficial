@@ -1756,7 +1756,7 @@ async fn bitwarden_import_maps_camelcase_and_field_types() {
     let dir = std::env::temp_dir().join(format!("pm-import-e2e-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let sk = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"; // 34 uppercase alphanumerics
-    let status = std::process::Command::new(bin)
+    let init_output = std::process::Command::new(bin)
         .args([
             "init-demo",
             "--out",
@@ -1768,9 +1768,14 @@ async fn bitwarden_import_maps_camelcase_and_field_types() {
             "--secret-key",
             sk,
         ])
-        .status()
+        .output()
         .unwrap();
-    assert!(status.success());
+    assert!(
+        init_output.status.success(),
+        "init-demo failed: status={:?} stderr={}",
+        init_output.status,
+        String::from_utf8_lossy(&init_output.stderr)
+    );
 
     let export = json!({
         "encrypted": false,

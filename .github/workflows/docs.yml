@@ -22,10 +22,17 @@ jobs:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-        with:
-          persist-credentials: false
+      # actions/checkout cannot fetch-by-SHA on this SHA-256 object-format repository;
+      # use the same clone pattern as ci.yml/release.yml (verified to work here).
+      - name: Checkout (SHA-256 compatible)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git clone --depth=1 --no-checkout "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" .
+          git fetch --depth=1 origin "${GITHUB_REF}" || git fetch --depth=1 origin "${GITHUB_SHA}"
+          git checkout FETCH_HEAD
+          git remote set-url origin "https://github.com/${GITHUB_REPOSITORY}.git"
       - name: Render README + SECURITY with pandoc
         run: |
           sudo apt-get update >/dev/null 2>&1
