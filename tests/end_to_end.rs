@@ -1449,7 +1449,6 @@ async fn revoked_jti_persistence_and_policy_dry_run() {
 #[tokio::test]
 async fn ssh_agent_lists_and_signs_without_exposing_private_key() {
     use base64::Engine as _;
-    use ed25519_dalek::{Signer as _, Verifier as _};
     use password_manager_mcp::policy::{PolicyConfig, PolicyEngine};
     use password_manager_mcp::risk::{GuardrailProfile, RiskConfig};
     use password_manager_mcp::sshagent;
