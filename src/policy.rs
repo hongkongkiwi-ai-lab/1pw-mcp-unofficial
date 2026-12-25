@@ -314,6 +314,14 @@ modes = ["ssh_sign"]
 action = "session"
 lease_ttl_secs = 1800
 
+# Dev/Staging vault writes (documents, create/rotate, import): approve once per 30m session
+[[rules]]
+name = "dev-write-session"
+vaults = ["Dev-Agents", "Staging"]
+modes = ["write"]
+action = "session"
+lease_ttl_secs = 1800
+
 # Dev-Agents vault: raw field reads ask once per 2h session
 [[rules]]
 name = "dev-session-read"
@@ -1711,7 +1719,7 @@ async fn prompt_windows_dialog(
     );
     let ps = format!(
         "Add-Type -AssemblyName System.Windows.Forms; $r = [System.Windows.Forms.MessageBox]::Show('{}', 'password-manager-mcp Approval', 'MessageBoxButtons::{buttons}', 'MessageBoxIcon::Warning'); Write-Output $r",
-        msg.replace('\'', '\'')
+        msg.replace('\'', "''")
     );
     let out = tokio::process::Command::new("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", &ps])

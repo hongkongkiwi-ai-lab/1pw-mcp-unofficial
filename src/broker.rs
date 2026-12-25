@@ -250,9 +250,12 @@ impl VaultBroker {
     /// Stable per-account device UUID so the upstream server sees a consistent device across
     /// syncs (1Password/Bitwarden flag devices that change identity on every login).
     fn persistent_device_id(email: &str) -> String {
-        let dir = std::env::var_os("HOME")
-            .map(|h| std::path::PathBuf::from(h).join(".password-manager-mcp"))
-            .unwrap_or_else(|| std::path::PathBuf::from("/tmp"));
+        // Persist only under the user's home dir (never world-writable /tmp); refuse to
+        // persist when HOME is unknown rather than risk a predictable global path.
+        let Some(home) = std::env::var_os("HOME") else {
+            return uuid::Uuid::new_v4().to_string();
+        };
+        let dir = std::path::PathBuf::from(home).join(".password-manager-mcp");
         let _ = std::fs::create_dir_all(&dir);
         let digest = crate::auth::sha256_hex(email);
         let file = dir.join(format!("device-{}.uuid", &digest[..16]));
@@ -264,7 +267,8 @@ impl VaultBroker {
         }
         let id = uuid::Uuid::new_v4().to_string();
         // Best-effort persistence; a throwaway id is only a UX/anti-fraud degradation.
-        let _ = std::fs::write(&file, &id);
+        // Atomic 0600 write (create_new + rename): symlink-safe, no partial file, no 0644 window.
+        let _ = crate::store::write_atomic_0600(&file, id.as_bytes());
         id
     }
 

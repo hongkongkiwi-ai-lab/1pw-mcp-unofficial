@@ -22,7 +22,7 @@ use password_manager_mcp::server::{AppState, serve};
 use password_manager_mcp::service::{
     ServiceConfig, install_service, service_status, uninstall_service,
 };
-use password_manager_mcp::store::EncryptedSnapshot;
+use password_manager_mcp::store::{EncryptedSnapshot, write_atomic_0600};
 use password_manager_mcp::tray::run_tray;
 use rand::Rng;
 use serde_json::json;
@@ -993,37 +993,6 @@ where
     }
 }
 
-/// Atomically write bytes with 0600 permissions (temp file created from birth with 0600).
-fn write_atomic_0600(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
-    use std::io::Write;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create {}", parent.display()))?;
-    }
-    let tmp = path.with_file_name(format!(
-        ".{}.tmp-{}",
-        path.file_name().and_then(|n| n.to_str()).unwrap_or("out"),
-        uuid::Uuid::new_v4().simple()
-    ));
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)
-            .with_context(|| format!("failed to create temp file for {}", path.display()))?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-    }
-    #[cfg(not(unix))]
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path)
-        .with_context(|| format!("failed to finalize {}", path.display()))?;
-    Ok(())
-}
-
 fn load_policy_config(path: Option<&PathBuf>) -> Result<PolicyConfig> {
     match path {
         Some(p) => {
@@ -1072,7 +1041,7 @@ fn agents_doc_to_json(doc: &toml_edit::DocumentMut) -> serde_json::Value {
 }
 
 fn save_policy_doc(path: &std::path::Path, doc: &toml_edit::DocumentMut) -> Result<()> {
-    write_atomic_0600(path, doc.to_string().as_bytes())
+    Ok(write_atomic_0600(path, doc.to_string().as_bytes())?)
 }
 
 fn run_agents(action: AgentsSubcommand) -> Result<()> {
@@ -1113,36 +1082,7 @@ fn run_agents(action: AgentsSubcommand) -> Result<()> {
             );
         }
         AgentsSubcommand::Rotate { name, path } => {
-            // Capture the existing scope, revoke, then re-register with a fresh token.
-            let doc = load_policy_doc(&path)?;
-            let existing = doc
-                .get("api_tokens")
-                .and_then(|i| i.as_array_of_tables())
-                .and_then(|a| {
-                    a.iter()
-                        .find(|t| t.get("name").and_then(|v| v.as_str()) == Some(name.as_str()))
-                })
-                .context(format!("agent '{name}' not found"))?;
-            let vaults: Vec<String> = existing
-                .get("allowed_vaults")
-                .and_then(|v| v.as_array())
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|i| i.as_str().map(str::to_string))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let modes: Vec<String> = existing
-                .get("allowed_modes")
-                .and_then(|v| v.as_array())
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|i| i.as_str().map(str::to_string))
-                        .collect()
-                })
-                .unwrap_or_else(|| vec!["metadata".into(), "blind_inject".into()]);
-            agents_revoke(&name, &path)?;
-            let raw_token = agents_register(&name, &path, vaults, &modes)?;
+            let raw_token = agents_rotate(&name, &path)?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&json!({
@@ -1172,6 +1112,15 @@ async fn run_document(unlock: &UnlockArgs, action: DocumentSubcommand) -> Result
             notes,
             tags,
         } => {
+            let meta = std::fs::metadata(&file)
+                .with_context(|| format!("failed to stat {}", file.display()))?;
+            if meta.len() as usize > DOCUMENT_MAX_BYTES {
+                bail!(
+                    "{} is {} bytes; field-backed documents are capped at {DOCUMENT_MAX_BYTES} bytes",
+                    file.display(),
+                    meta.len()
+                );
+            }
             let bytes = std::fs::read(&file)
                 .with_context(|| format!("failed to read {}", file.display()))?;
             if bytes.len() > DOCUMENT_MAX_BYTES {
@@ -1188,6 +1137,20 @@ async fn run_document(unlock: &UnlockArgs, action: DocumentSubcommand) -> Result
                 .to_string();
             let item_title = title.unwrap_or_else(|| file_name.clone());
             let broker = build_unlocked_broker(unlock).await?;
+            broker
+                .policy()
+                .authorize(AuthzRequest {
+                    caller: unlock.caller.clone(),
+                    action: "cli_document_put".into(),
+                    vault: Some(vault.clone()),
+                    item: Some(item_title.clone()),
+                    field: None,
+                    category: Some("006".into()),
+                    tags: vec![],
+                    mode: AccessMode::Write,
+                    capability_token: unlock.lease.clone(),
+                })
+                .await?;
             let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
             let created = broker
                 .create_item(
@@ -1224,6 +1187,20 @@ async fn run_document(unlock: &UnlockArgs, action: DocumentSubcommand) -> Result
             out,
         } => {
             let broker = build_unlocked_broker(unlock).await?;
+            broker
+                .policy()
+                .authorize(AuthzRequest {
+                    caller: unlock.caller.clone(),
+                    action: "cli_document_get".into(),
+                    vault: vault.clone(),
+                    item: Some(item.clone()),
+                    field: None,
+                    category: None,
+                    tags: vec![],
+                    mode: AccessMode::ReadField,
+                    capability_token: unlock.lease.clone(),
+                })
+                .await?;
             let it = broker.get_item_scoped(&item, vault.as_deref(), &[]).await?;
             let fields = it
                 .details
@@ -1255,6 +1232,9 @@ async fn run_document(unlock: &UnlockArgs, action: DocumentSubcommand) -> Result
             let bytes = base64::engine::general_purpose::STANDARD
                 .decode(encoded.trim())
                 .context("document field is not valid base64")?;
+            if bytes.len() > DOCUMENT_MAX_BYTES {
+                bail!("stored document exceeds the {DOCUMENT_MAX_BYTES}-byte cap");
+            }
             broker.lock_by(&unlock.caller).await;
             write_atomic_0600(&out, &bytes)?;
             println!(
@@ -1302,16 +1282,13 @@ fn agents_register(
     table.insert("name", toml_edit::value(name.to_string()));
     table.insert("sha256", toml_edit::value(sha256_hex(&raw_token)));
     table.insert("caller", toml_edit::value(name.to_string()));
-    let vaults = if vault.is_empty() {
-        vec!["*".to_string()]
-    } else {
-        vault
-    };
-    let mut arr = toml_edit::Array::new();
-    for v in &vaults {
-        arr.push(v.as_str());
-    }
-    table.insert("allowed_vaults", toml_edit::value(arr));
+    if !vault.is_empty() {
+        let mut arr = toml_edit::Array::new();
+        for v in &vault {
+            arr.push(v.as_str());
+        }
+        table.insert("allowed_vaults", toml_edit::value(arr));
+    } // omitted when empty: ApiTokenConfig default inherits the daemon allowlist
     let mut modes_arr = toml_edit::Array::new();
     for m in &modes {
         modes_arr.push(m.as_str());
@@ -1324,6 +1301,27 @@ fn agents_register(
         .as_array_of_tables_mut()
         .context("api_tokens must be an array of tables")?
         .push(table);
+    save_policy_doc(path, &doc)?;
+    Ok(raw_token)
+}
+
+/// Rotate an agent in a single read-modify-write: replace only the sha256 digest, preserving
+/// the stored scope exactly as authored (arrays or scalars), so scope can never be silently
+/// rewritten and a failed write cannot leave the agent revoked.
+fn agents_rotate(name: &str, path: &std::path::Path) -> Result<String> {
+    let mut doc = load_policy_doc(&path.to_path_buf())?;
+    let table = doc
+        .get_mut("api_tokens")
+        .and_then(|i| i.as_array_of_tables_mut())
+        .and_then(|a| {
+            a.iter_mut()
+                .find(|t| t.get("name").and_then(|v| v.as_str()) == Some(name))
+        })
+        .context(format!("agent '{name}' not found in {}", path.display()))?;
+    let mut bytes = [0u8; 32];
+    rand::rng().fill_bytes(&mut bytes);
+    let raw_token = format!("pm_{}", hex::encode(bytes));
+    table.insert("sha256", toml_edit::value(sha256_hex(&raw_token)));
     save_policy_doc(path, &doc)?;
     Ok(raw_token)
 }

@@ -285,3 +285,45 @@ impl EncryptedSnapshot {
         })
     }
 }
+
+/// Atomically write bytes with 0600 permissions (temp file created from birth with 0600).
+/// `create_new` + rename is symlink-safe and leaves no 0644 window; `fsync` before rename
+/// guarantees the content is on disk when the final path appears.
+pub fn write_atomic_0600(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            crate::error::OpError::Protocol(format!("failed to create {}: {e}", parent.display()))
+        })?;
+    }
+    let tmp = path.with_file_name(format!(
+        ".{}.tmp-{}",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("out"),
+        uuid::Uuid::new_v4().simple()
+    ));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|e| {
+                crate::error::OpError::Protocol(format!("failed to create temp file: {e}"))
+            })?;
+        f.write_all(bytes).map_err(|e| {
+            crate::error::OpError::Protocol(format!("failed to write temp file: {e}"))
+        })?;
+        f.sync_all().map_err(|e| {
+            crate::error::OpError::Protocol(format!("failed to sync temp file: {e}"))
+        })?;
+    }
+    #[cfg(not(unix))]
+    std::fs::write(&tmp, bytes)
+        .map_err(|e| crate::error::OpError::Protocol(format!("write failed: {e}")))?;
+    std::fs::rename(&tmp, path).map_err(|e| {
+        crate::error::OpError::Protocol(format!("failed to finalize {}: {e}", path.display()))
+    })?;
+    Ok(())
+}
