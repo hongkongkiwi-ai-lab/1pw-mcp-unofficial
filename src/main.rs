@@ -1221,7 +1221,9 @@ async fn run_document(unlock: &UnlockArgs, action: DocumentSubcommand) -> Result
                     let label = f.get("label").and_then(|v| v.as_str()).unwrap_or_default();
                     id.starts_with(DOCUMENT_FIELD_PREFIX)
                         && wanted
-                            .map(|w| label == w || id == format!("{DOCUMENT_FIELD_PREFIX}{w}").as_str())
+                            .map(|w| {
+                                label == w || id == format!("{DOCUMENT_FIELD_PREFIX}{w}").as_str()
+                            })
                             .unwrap_or(true)
                 })
                 .context("no stored document field on this item (pass --name when several)")?;

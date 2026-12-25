@@ -1605,11 +1605,142 @@ async fn prompt_native_dialog(
             _ => ApprovalOutcome::Deny,
         }
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        prompt_linux_dialog(req, action, ttl_secs).await
+    }
+    #[cfg(target_os = "windows")]
+    {
+        prompt_windows_dialog(req, action, ttl_secs).await
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         let _ = (req, action, ttl_secs);
         ApprovalOutcome::Deny
     }
+}
+
+/// Linux native dialog: zenity, then kdialog; fails closed to Deny when neither exists.
+#[cfg(target_os = "linux")]
+async fn prompt_linux_dialog(
+    req: &AuthzRequest,
+    action: PolicyAction,
+    ttl_secs: u64,
+) -> ApprovalOutcome {
+    let allow_session = action == PolicyAction::Session;
+    let msg = format!(
+        "password-manager-mcp approval\nCaller: {}\nMode: {}\nVault: {}\nItem: {}\nField: {}",
+        sanitize_dialog_text(&req.caller),
+        req.mode.as_str(),
+        sanitize_dialog_text(req.vault.as_deref().unwrap_or("*")),
+        sanitize_dialog_text(req.item.as_deref().unwrap_or("*")),
+        sanitize_dialog_text(req.field.as_deref().unwrap_or("*"))
+    );
+    // zenity returns exit code 0 for the clicked button text on stdout.
+    if let Ok(out) = tokio::process::Command::new("/usr/bin/zenity")
+        .arg("--question")
+        .arg("--title=password-manager-mcp Approval")
+        .arg(format!("--text={msg}"))
+        .arg(if allow_session {
+            "--extra-button=Approve Session"
+        } else {
+            "--extra-button=Approve Once"
+        })
+        .arg("--ok-label=Approve Once")
+        .arg("--cancel-label=Deny")
+        .env_clear()
+        .output()
+        .await
+    {
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        return match stdout.as_str() {
+            "Approve Session" if allow_session => ApprovalOutcome::ApproveSession { ttl_secs },
+            _ if out.status.success() => ApprovalOutcome::ApproveOnce,
+            _ => ApprovalOutcome::Deny,
+        };
+    }
+    // kdialog: exit code 0 = yes/ok.
+    if let Ok(out) = tokio::process::Command::new("/usr/bin/kdialog")
+        .arg("--title")
+        .arg("password-manager-mcp Approval")
+        .arg("--yesno")
+        .arg(&msg)
+        .env_clear()
+        .output()
+        .await
+    {
+        return if out.status.success() {
+            ApprovalOutcome::ApproveOnce
+        } else {
+            ApprovalOutcome::Deny
+        };
+    }
+    ApprovalOutcome::Deny
+}
+
+/// Windows native dialog via PowerShell MessageBox (System.Windows.Forms); no Hello biometrics yet.
+#[cfg(target_os = "windows")]
+async fn prompt_windows_dialog(
+    req: &AuthzRequest,
+    action: PolicyAction,
+    ttl_secs: u64,
+) -> ApprovalOutcome {
+    let allow_session = action == PolicyAction::Session;
+    let buttons = if allow_session {
+        "YesNoCancel"
+    } else {
+        "YesNo"
+    };
+    let msg = format!(
+        "password-manager-mcp approval\nCaller: {}\nMode: {}\nVault: {}\nItem: {}\nField: {}\n\nYes = Approve Once,{} No = Deny{}",
+        sanitize_dialog_text(&req.caller),
+        req.mode.as_str(),
+        sanitize_dialog_text(req.vault.as_deref().unwrap_or("*")),
+        sanitize_dialog_text(req.item.as_deref().unwrap_or("*")),
+        sanitize_dialog_text(req.field.as_deref().unwrap_or("*")),
+        if allow_session {
+            " Cancel = Approve Session,"
+        } else {
+            ""
+        },
+        if allow_session {
+            " (cancel maps to session)"
+        } else {
+            ""
+        }
+    );
+    let ps = format!(
+        "Add-Type -AssemblyName System.Windows.Forms; $r = [System.Windows.Forms.MessageBox]::Show('{}', 'password-manager-mcp Approval', 'MessageBoxButtons::{buttons}', 'MessageBoxIcon::Warning'); Write-Output $r",
+        msg.replace('\'', '\'')
+    );
+    let out = tokio::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
+        .env_clear()
+        .output()
+        .await;
+    match out {
+        Ok(o) if o.status.success() => {
+            let choice = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            match choice.as_str() {
+                "Yes" => ApprovalOutcome::ApproveOnce,
+                "Cancel" if allow_session => ApprovalOutcome::ApproveSession { ttl_secs },
+                _ => ApprovalOutcome::Deny,
+            }
+        }
+        _ => ApprovalOutcome::Deny,
+    }
+}
+
+/// Strip control characters and quote/escape sequences from text embedded in dialogs.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn sanitize_dialog_text(s: &str) -> String {
+    s.chars()
+        .filter(|c| !c.is_control())
+        .map(|c| match c {
+            '"' | '\'' | '\\' | '`' | '$' => ' ',
+            other => other,
+        })
+        .collect()
 }
 
 #[cfg(target_os = "macos")]
