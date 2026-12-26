@@ -1,0 +1,9 @@
+/Users/andy/.t3/scratch/2026-12-24-i-find-it-really-annoying-4297a912/fuzz/target/debug/build/anstyle-parse/7a5eeb58553a1f28/out/anstyle_parse-7a5eeb58553a1f28.d: /Users/andy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/anstyle-parse-1.0.1/src/lib.rs /Users/andy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/anstyle-parse-1.0.1/src/params.rs /Users/andy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/anstyle-parse-1.0.1/src/state/mod.rs /Users/andy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/anstyle-parse-1.0.1/src/state/definitions.rs /Users/andy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/anstyle-parse-1.0.1/src/state/table.rs
+
+/Users/andy/.t3/scratch/2026-12-24-i-find-it-really-annoying-4297a912/fuzz/target/debug/build/anstyle-parse/7a5eeb58553a1f28/out/libanstyle_parse-7a5eeb58553a1f28.rmeta: /Users/andy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/anstyle-parse-1.0.1/src/lib.rs /Users/andy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/anstyle-parse-1.0.1/src/params.rs /Users/andy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/anstyle-parse-1.0.1/src/state/mod.rs /Users/andy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/anstyle-parse-1.0.1/src/state/definitions.rs /Users/andy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/anstyle-parse-1.0.1/src/state/table.rs
+
+/Users/andy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/anstyle-parse-1.0.1/src/lib.rs:
+/Users/andy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/anstyle-parse-1.0.1/src/params.rs:
+/Users/andy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/anstyle-parse-1.0.1/src/state/mod.rs:
+/Users/andy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/anstyle-parse-1.0.1/src/state/definitions.rs:
+/Users/andy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/anstyle-parse-1.0.1/src/state/table.rs:

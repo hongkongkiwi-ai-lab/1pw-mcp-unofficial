@@ -380,6 +380,17 @@ pub async fn run_ssh_agent(
     Ok(())
 }
 
+/// Fuzzing entry point: parse an agent message payload the same way the framing loop does.
+/// Returns (blob, data, flags) for sign requests; None for malformed frames.
+#[doc(hidden)]
+pub fn parse_wire_payload(payload: &[u8]) -> Option<(Vec<u8>, Vec<u8>, u32)> {
+    let mut offset = 0usize;
+    let blob = read_str(payload, &mut offset).ok()?;
+    let data = read_str(payload, &mut offset).ok()?;
+    let flags = read_u32(payload, &mut offset).ok()?;
+    Some((blob, data, flags))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

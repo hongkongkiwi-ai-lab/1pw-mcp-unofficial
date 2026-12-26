@@ -2496,6 +2496,7 @@ async fn main() -> Result<()> {
                 .context("export has no items array")?;
             let mut created = 0usize;
             let mut skipped = 0usize;
+            let mut duplicates = 0usize;
             let mut skip_reasons: Vec<serde_json::Value> = Vec::new();
             let mut failed: Vec<serde_json::Value> = Vec::new();
             for item in items {
@@ -2540,6 +2541,44 @@ async fn main() -> Result<()> {
                     tags.push(f);
                 }
                 let mut fields: Vec<NewFieldSpec> = Vec::new();
+                // Dedupe: Bitwarden ids are stable across exports. Tag each imported item
+                // with its external id and skip records already imported before.
+                let external_id = item.get("id").and_then(|v| v.as_str()).unwrap_or_default();
+                if !external_id.is_empty() {
+                    let already = broker
+                        .list_items_filtered(Some(&canonical_vault), None, None)
+                        .await
+                        .map(|items| {
+                            items.iter().any(|it| {
+                                it.details
+                                    .get("fields")
+                                    .and_then(|f| f.as_array())
+                                    .is_some_and(|fs| {
+                                        fs.iter().any(|f| {
+                                            f.get("id").and_then(|v| v.as_str())
+                                                == Some("pm_external_id")
+                                                && f.get("value").and_then(|v| v.as_str())
+                                                    == Some(external_id)
+                                        })
+                                    })
+                            })
+                        })
+                        .unwrap_or(false);
+                    if already {
+                        duplicates += 1;
+                        skip_reasons.push(json!({
+                            "title": name,
+                            "reason": format!("already imported (external id {external_id})"),
+                        }));
+                        continue;
+                    }
+                    fields.push(NewFieldSpec {
+                        id: "pm_external_id".into(),
+                        label: "external id".into(),
+                        value: external_id.to_string(),
+                        concealed: false,
+                    });
+                }
                 match category {
                     "001" => {
                         if let Some(login) = item.get("login") {
@@ -2766,11 +2805,11 @@ async fn main() -> Result<()> {
                 serde_json::to_string_pretty(&json!({
                     "imported": created,
                     "skipped": skipped,
+                    "duplicates": duplicates,
                     "skipped_items": skip_reasons,
                     "failed": failed,
                     "vault": vault,
                     "dry_run": dry_run,
-                    "note": "imported items receive fresh UUIDs; re-running the same export creates duplicates",
                 }))?
             );
         }

@@ -1,0 +1,13 @@
+/Users/andy/.t3/scratch/2026-12-24-i-find-it-really-annoying-4297a912/fuzz/target/debug/build/phc/7ebfbc62aece700f/out/phc-7ebfbc62aece700f.d: /Users/andy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/phc-0.6.1/src/lib.rs /Users/andy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/phc-0.6.1/src/error.rs /Users/andy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/phc-0.6.1/src/ident.rs /Users/andy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/phc-0.6.1/src/output.rs /Users/andy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/phc-0.6.1/src/params.rs /Users/andy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/phc-0.6.1/src/salt.rs /Users/andy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/phc-0.6.1/src/string_buf.rs /Users/andy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/phc-0.6.1/src/value.rs /Users/andy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/phc-0.6.1/src/../README.md
+
+/Users/andy/.t3/scratch/2026-12-24-i-find-it-really-annoying-4297a912/fuzz/target/debug/build/phc/7ebfbc62aece700f/out/libphc-7ebfbc62aece700f.rmeta: /Users/andy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/phc-0.6.1/src/lib.rs /Users/andy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/phc-0.6.1/src/error.rs /Users/andy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/phc-0.6.1/src/ident.rs /Users/andy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/phc-0.6.1/src/output.rs /Users/andy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/phc-0.6.1/src/params.rs /Users/andy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/phc-0.6.1/src/salt.rs /Users/andy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/phc-0.6.1/src/string_buf.rs /Users/andy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/phc-0.6.1/src/value.rs /Users/andy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/phc-0.6.1/src/../README.md
+
+/Users/andy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/phc-0.6.1/src/lib.rs:
+/Users/andy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/phc-0.6.1/src/error.rs:
+/Users/andy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/phc-0.6.1/src/ident.rs:
+/Users/andy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/phc-0.6.1/src/output.rs:
+/Users/andy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/phc-0.6.1/src/params.rs:
+/Users/andy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/phc-0.6.1/src/salt.rs:
+/Users/andy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/phc-0.6.1/src/string_buf.rs:
+/Users/andy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/phc-0.6.1/src/value.rs:
+/Users/andy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/phc-0.6.1/src/../README.md:

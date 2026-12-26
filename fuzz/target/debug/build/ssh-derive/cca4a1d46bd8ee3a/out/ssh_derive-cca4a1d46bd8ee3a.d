@@ -1,0 +1,10 @@
+/Users/andy/.t3/scratch/2026-12-24-i-find-it-really-annoying-4297a912/fuzz/target/debug/build/ssh-derive/cca4a1d46bd8ee3a/out/ssh_derive-cca4a1d46bd8ee3a.d: /Users/andy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/ssh-derive-0.4.2/src/lib.rs /Users/andy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/ssh-derive-0.4.2/src/attributes.rs /Users/andy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/ssh-derive-0.4.2/src/decode.rs /Users/andy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/ssh-derive-0.4.2/src/encode.rs /Users/andy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/ssh-derive-0.4.2/src/tag.rs /Users/andy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/ssh-derive-0.4.2/src/../README.md
+
+/Users/andy/.t3/scratch/2026-12-24-i-find-it-really-annoying-4297a912/fuzz/target/debug/build/ssh-derive/cca4a1d46bd8ee3a/out/libssh_derive-cca4a1d46bd8ee3a.dylib: /Users/andy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/ssh-derive-0.4.2/src/lib.rs /Users/andy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/ssh-derive-0.4.2/src/attributes.rs /Users/andy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/ssh-derive-0.4.2/src/decode.rs /Users/andy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/ssh-derive-0.4.2/src/encode.rs /Users/andy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/ssh-derive-0.4.2/src/tag.rs /Users/andy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/ssh-derive-0.4.2/src/../README.md
+
+/Users/andy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/ssh-derive-0.4.2/src/lib.rs:
+/Users/andy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/ssh-derive-0.4.2/src/attributes.rs:
+/Users/andy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/ssh-derive-0.4.2/src/decode.rs:
+/Users/andy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/ssh-derive-0.4.2/src/encode.rs:
+/Users/andy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/ssh-derive-0.4.2/src/tag.rs:
+/Users/andy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/ssh-derive-0.4.2/src/../README.md:
