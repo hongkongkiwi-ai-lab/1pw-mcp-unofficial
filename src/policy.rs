@@ -6,7 +6,7 @@ use crate::risk::{
     RiskAssessment, RiskConfig, RiskContext, RiskLevel, apply_guardrails, assess_risk,
 };
 use crate::webhook::{WebhookConfig, WebhookEvent, dispatch_webhooks};
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;

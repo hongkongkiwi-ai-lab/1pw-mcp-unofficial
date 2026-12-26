@@ -12,8 +12,9 @@ use crate::policy::{AccessMode, AuthzRequest};
 use ed25519_dalek::Signer;
 use rsa::pkcs1v15::SigningKey;
 use rsa::signature::hazmat::PrehashSigner;
-use sha2_v11::Sha256 as Sha256Digest;
-use sha2_v11::Sha512 as Sha512Digest;
+use sha2::Digest as _;
+use sha2::Sha256 as Sha256Digest;
+use sha2::Sha512 as Sha512Digest;
 use ssh_key::{PrivateKey, PublicKey};
 use std::path::Path;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -215,27 +216,19 @@ pub async fn sign_identity(
                 .map_err(|e| OpError::Crypto(format!("failed to load RSA key: {e}")))?;
             // rsa 0.10 exposes prehash signing; hash the challenge with the matching digest.
             let (algo, digest): (&str, Vec<u8>) = if flags & SSH_AGENT_RSA_SHA2_512 != 0 {
-                use sha2_v11::Digest as _;
-                (
-                    "rsa-sha2-512",
-                    Sha512Digest::new_with_prefix(data).finalize().to_vec(),
-                )
+                ("rsa-sha2-512", Sha512Digest::digest(data).to_vec())
             } else {
-                use sha2_v11::Digest as _;
-                (
-                    "rsa-sha2-256",
-                    Sha256Digest::new_with_prefix(data).finalize().to_vec(),
-                )
+                ("rsa-sha2-256", Sha256Digest::digest(data).to_vec())
             };
             let signature = match algo {
                 "rsa-sha2-512" => {
-                    let sk = SigningKey::<sha2_v11::Sha512>::new(rsa_key);
+                    let sk = SigningKey::<sha2::Sha512>::new(rsa_key);
                     sig_bytes(sk.sign_prehash(&digest).map_err(|e| {
                         OpError::Crypto(format!("RSA-SHA512 signature failed: {e}"))
                     })?)
                 }
                 _ => {
-                    let sk = SigningKey::<sha2_v11::Sha256>::new(rsa_key);
+                    let sk = SigningKey::<sha2::Sha256>::new(rsa_key);
                     sig_bytes(sk.sign_prehash(&digest).map_err(|e| {
                         OpError::Crypto(format!("RSA-SHA256 signature failed: {e}"))
                     })?)

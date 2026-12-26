@@ -1,6 +1,6 @@
 use crate::error::{OpError, Result};
 use aes_gcm::{
-    Aes256Gcm, Nonce,
+    Aes256Gcm,
     aead::{Aead, KeyInit},
 };
 use base64::{Engine as _, engine::general_purpose};
@@ -154,7 +154,7 @@ pub fn encrypt_aes256_gcm(
     let mut iv = [0u8; 12];
     rand::rng().fill_bytes(&mut iv);
     let ciphertext = cipher
-        .encrypt(Nonce::from_slice(&iv), plaintext)
+        .encrypt(&iv.into(), plaintext)
         .map_err(|e| OpError::Crypto(format!("AES-256-GCM encrypt failed: {e}")))?;
     Ok(SymEncryptedData {
         kid: kid.to_string(),
@@ -168,16 +168,20 @@ pub fn encrypt_aes256_gcm(
 pub fn decrypt_aes256_gcm(key: &[u8; 32], iv_b64: &str, data_b64: &str) -> Result<Vec<u8>> {
     let cipher = Aes256Gcm::new_from_slice(key)
         .map_err(|e| OpError::Crypto(format!("AES-256-GCM init failed: {e}")))?;
-    let iv = b64_decode(iv_b64)?;
-    if iv.len() != 12 {
+    let iv_vec = b64_decode(iv_b64)?;
+    if iv_vec.len() != 12 {
         return Err(OpError::Crypto(format!(
             "expected 12-byte GCM IV, got {}",
-            iv.len()
+            iv_vec.len()
         )));
     }
+    let iv: [u8; 12] = iv_vec
+        .as_slice()
+        .try_into()
+        .expect("12-byte IV checked above");
     let ciphertext = b64_decode(data_b64)?;
     cipher
-        .decrypt(Nonce::from_slice(&iv), ciphertext.as_ref())
+        .decrypt(&iv.into(), ciphertext.as_ref())
         .map_err(|e| OpError::Crypto(format!("AES-256-GCM decrypt failed: {e}")))
 }
 
@@ -190,8 +194,8 @@ pub fn encrypt_rsa_oaep(
 ) -> Result<AsymEncryptedData> {
     let mut rng = rand::rngs::SysRng;
     let ciphertext = match enc {
-        "RSA-OAEP-256" => pub_key.encrypt(&mut rng, Oaep::<sha2_v11::Sha256>::new(), plaintext),
-        _ => pub_key.encrypt(&mut rng, Oaep::<sha1_v11::Sha1>::new(), plaintext),
+        "RSA-OAEP-256" => pub_key.encrypt(&mut rng, Oaep::<sha2::Sha256>::new(), plaintext),
+        _ => pub_key.encrypt(&mut rng, Oaep::<sha1::Sha1>::new(), plaintext),
     }
     .map_err(|e| OpError::Crypto(format!("RSA-OAEP encrypt failed: {e}")))?;
 
@@ -207,11 +211,11 @@ pub fn decrypt_rsa_oaep(pri_key: &PrivateKey, env: &AsymEncryptedData) -> Result
     let ciphertext = b64_decode(&env.data)?;
     match env.enc.as_str() {
         "RSA-OAEP-256" => pri_key
-            .decrypt(Oaep::<sha2_v11::Sha256>::new(), &ciphertext)
+            .decrypt(Oaep::<sha2::Sha256>::new(), &ciphertext)
             .map_err(|e| OpError::Crypto(format!("RSA-OAEP-256 decrypt failed: {e}"))),
         _ => pri_key
-            .decrypt(Oaep::<sha1_v11::Sha1>::new(), &ciphertext)
-            .or_else(|_| pri_key.decrypt(Oaep::<sha2_v11::Sha256>::new(), &ciphertext))
+            .decrypt(Oaep::<sha1::Sha1>::new(), &ciphertext)
+            .or_else(|_| pri_key.decrypt(Oaep::<sha2::Sha256>::new(), &ciphertext))
             .map_err(|e| OpError::Crypto(format!("RSA-OAEP decrypt failed: {e}"))),
     }
 }

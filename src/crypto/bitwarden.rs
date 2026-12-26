@@ -2,9 +2,9 @@ use crate::error::{OpError, Result};
 use aes::Aes256;
 use argon2::{Algorithm, Argon2, Params, Version};
 use base64::{Engine as _, engine::general_purpose};
-use cbc::cipher::{BlockDecryptMut, BlockEncryptMut, KeyIvInit, block_padding::Pkcs7};
+use cbc::cipher::{BlockModeDecrypt, BlockModeEncrypt, KeyIvInit, block_padding::Pkcs7};
 use hkdf::Hkdf;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use pbkdf2::pbkdf2;
 use rand::Rng;
 use rsa::pkcs8::DecodePrivateKey;
@@ -160,8 +160,8 @@ pub fn stretch_key(master_key: &BitwardenMasterKey) -> Result<BitwardenSymKey> {
 pub fn encrypt_cipher_string(key: &BitwardenSymKey, plaintext: &[u8]) -> Result<String> {
     let mut iv = [0u8; 16];
     rand::rng().fill_bytes(&mut iv);
-    let ct = Aes256CbcEnc::new(&key.enc_key.into(), &iv.into())
-        .encrypt_padded_vec_mut::<Pkcs7>(plaintext);
+    let ct =
+        Aes256CbcEnc::new(&key.enc_key.into(), &iv.into()).encrypt_padded_vec::<Pkcs7>(plaintext);
     let mut mac = HmacSha256::new_from_slice(&key.mac_key).expect("HMAC accepts any key size");
     mac.update(&iv);
     mac.update(&ct);
@@ -216,8 +216,12 @@ pub fn decrypt_cipher_string(
                     "Bitwarden CipherString HMAC verification failed".into(),
                 ));
             }
-            let pt = Aes256CbcDec::new(&key.enc_key.into(), iv.as_slice().into())
-                .decrypt_padded_vec_mut::<Pkcs7>(&ct)
+            let iv_arr: aes::cipher::Array<u8, _> = iv
+                .as_slice()
+                .try_into()
+                .map_err(|_| OpError::Crypto("invalid AES-CBC IV length".into()))?;
+            let pt = Aes256CbcDec::new(&key.enc_key.into(), &iv_arr)
+                .decrypt_padded_vec::<Pkcs7>(&ct)
                 .map_err(|_| OpError::Crypto("Bitwarden AES-256-CBC decrypt failed".into()))?;
             Ok(Zeroizing::new(pt))
         }
@@ -234,8 +238,12 @@ pub fn decrypt_cipher_string(
             let ct = general_purpose::STANDARD
                 .decode(parts[1])
                 .map_err(|e| OpError::Crypto(format!("invalid cipher ct base64: {e}")))?;
-            let pt = Aes256CbcDec::new(&key.enc_key.into(), iv.as_slice().into())
-                .decrypt_padded_vec_mut::<Pkcs7>(&ct)
+            let iv_arr: aes::cipher::Array<u8, _> = iv
+                .as_slice()
+                .try_into()
+                .map_err(|_| OpError::Crypto("invalid legacy AES-CBC IV length".into()))?;
+            let pt = Aes256CbcDec::new(&key.enc_key.into(), &iv_arr)
+                .decrypt_padded_vec::<Pkcs7>(&ct)
                 .map_err(|_| OpError::Crypto("Bitwarden legacy AES-CBC decrypt failed".into()))?;
             Ok(Zeroizing::new(pt))
         }
@@ -249,7 +257,7 @@ pub fn decrypt_cipher_string(
 pub fn encrypt_rsa_cipher_string(pub_key: &PublicKey, plaintext: &[u8]) -> Result<String> {
     let mut rng = rand::rngs::SysRng;
     let ct = pub_key
-        .encrypt(&mut rng, Oaep::<sha1_v11::Sha1>::new(), plaintext)
+        .encrypt(&mut rng, Oaep::<sha1::Sha1>::new(), plaintext)
         .map_err(|e| OpError::Crypto(format!("Bitwarden RSA-OAEP encrypt failed: {e}")))?;
     Ok(format!("4.{}", general_purpose::STANDARD.encode(ct)))
 }
@@ -268,10 +276,10 @@ pub fn decrypt_rsa_cipher_string(
         .map_err(|e| OpError::Crypto(format!("invalid RSA cipher base64: {e}")))?;
     let pt = match ctype {
         "4" => pri_key
-            .decrypt(Oaep::<sha1_v11::Sha1>::new(), &ct)
+            .decrypt(Oaep::<sha1::Sha1>::new(), &ct)
             .map_err(|e| OpError::Crypto(format!("Bitwarden RSA-OAEP-SHA1 decrypt failed: {e}")))?,
         "3" => pri_key
-            .decrypt(Oaep::<sha2_v11::Sha256>::new(), &ct)
+            .decrypt(Oaep::<sha2::Sha256>::new(), &ct)
             .map_err(|e| {
                 OpError::Crypto(format!("Bitwarden RSA-OAEP-SHA256 decrypt failed: {e}"))
             })?,
