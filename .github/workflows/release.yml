@@ -270,11 +270,11 @@ jobs:
       - name: Sign SHA256SUMS (keyless, GitHub OIDC; publication fails if signing fails)
         if: hashFiles('artifacts/SHA256SUMS') != ''
         run: |
-          cosign sign-blob --yes --upload=false \
+          cosign sign-blob --yes \
             --output-signature artifacts/SHA256SUMS.sig \
-            --bundle artifacts/SHA256SUMS.bundle \
+            --output-certificate artifacts/SHA256SUMS.cert \
             artifacts/SHA256SUMS
-          echo "SHA256SUMS signed keylessly (signature + verification bundle published)"
+          echo "SHA256SUMS signed keylessly (signature + certificate published)"
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3
@@ -283,7 +283,7 @@ jobs:
           files: |
             artifacts/password-manager-mcp-*
             artifacts/SHA256SUMS.sig
-            artifacts/SHA256SUMS.bundle
+            artifacts/SHA256SUMS.cert
             artifacts/password-manager-mcp.scoop.json
             artifacts/SHA256SUMS
             artifacts/checksums.txt
