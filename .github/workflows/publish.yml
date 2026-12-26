@@ -1,0 +1,35 @@
+name: Publish
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  crates-io:
+    name: Publish crate to crates.io
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout (SHA-256 compatible)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git clone --depth=1 --no-checkout "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" .
+          git fetch --depth=1 origin "${GITHUB_REF}" || git fetch --depth=1 origin "${GITHUB_SHA}"
+          git checkout FETCH_HEAD
+          git remote set-url origin "https://github.com/${GITHUB_REPOSITORY}.git"
+      - name: Install rust toolchain
+        run: rustup toolchain install stable --profile minimal
+      - name: Publish to crates.io (requires CRATES_IO_TOKEN secret)
+        if: ${{ env.CRATES_IO_TOKEN != '' }}
+        env:
+          CRATES_IO_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
+        run: |
+          cargo +stable publish --locked --token "$CRATES_IO_TOKEN"
+      - name: Skipped (no CRATES_IO_TOKEN configured)
+        if: ${{ env.CRATES_IO_TOKEN == '' }}
+        run: echo "Set the CRATES_IO_TOKEN repository secret to enable crates.io publishing."
